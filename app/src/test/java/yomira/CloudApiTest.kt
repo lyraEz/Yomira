@@ -119,6 +119,72 @@ class CloudApiTest {
         assertTrue(requests.last().startsWith("GET /result.mkv"))
     }
 
+    private fun serveRanges(content: ByteArray, honourRanges: Boolean = true) = respond("/result.mkv") { _, _, _, range ->
+        val bounds = range?.removePrefix("bytes=")?.split('-')
+        if (bounds == null || !honourRanges) {
+            200 to content
+        } else {
+            val end = bounds[1].toIntOrNull()?.plus(1) ?: content.size
+            206 to content.copyOfRange(bounds[0].toInt(), end)
+        }
+    }
+
+    private fun ranges() = requests.filter { it.startsWith("GET /result.mkv") }
+
+    @Test
+    fun `download fetches the pieces over several connections`(@TempDir dir: File) {
+        val content = ByteArray(700_000) { (it * 7 % 253).toByte() }
+        val seen = mutableListOf<String?>()
+        respond("/result.mkv") { _, _, _, range ->
+            seen += range
+            val (start, end) = range!!.removePrefix("bytes=").split('-').map { it.toInt() }
+            206 to content.copyOfRange(start, end + 1)
+        }
+        val target = File(dir, "result.mkv.part")
+        var last = 0L
+        CloudApi(base, key).download("$base/result.mkv", target, content.size.toLong(), { last = it }, { false }, 100_000, 3)
+        assertArrayEquals(content, target.readBytes())
+        assertEquals(content.size.toLong(), last)
+        assertEquals((0 until 7).map { "bytes=${it * 100_000}-${minOf(700_000, (it + 1) * 100_000) - 1}" }.toSet(), seen.toSet())
+        assertFalse(File(dir, "result.mkv.part.pieces").exists())
+    }
+
+    @Test
+    fun `download in pieces fetches only the pieces not written yet`(@TempDir dir: File) {
+        val content = ByteArray(450_000) { (it % 241).toByte() }
+        serveRanges(content)
+        val target = File(dir, "result.mkv.part").apply {
+            writeBytes(ByteArray(content.size))
+            java.io.RandomAccessFile(this, "rw").use { it.seek(100_000); it.write(content, 100_000, 100_000) }
+        }
+        File(dir, "result.mkv.part.pieces").writeText("1\n")
+        CloudApi(base, key).download("$base/result.mkv", target, content.size.toLong(), {}, { false }, 100_000, 2)
+        assertArrayEquals(content, target.readBytes())
+        assertEquals(4, ranges().size)
+        assertFalse(ranges().any { it.contains("100000") })
+    }
+
+    @Test
+    fun `download in pieces continues a file from a one-connection download`(@TempDir dir: File) {
+        val content = ByteArray(450_000) { (it % 239).toByte() }
+        serveRanges(content)
+        val target = File(dir, "result.mkv.part").apply { writeBytes(content.copyOfRange(0, 250_000)) }
+        CloudApi(base, key).download("$base/result.mkv", target, content.size.toLong(), {}, { false }, 100_000, 2)
+        assertArrayEquals(content, target.readBytes())
+        // Pieces 0 and 1 were complete; piece 2 was only half there, so it is fetched again.
+        assertEquals(3, ranges().size)
+    }
+
+    @Test
+    fun `download falls back to one connection when ranges are ignored`(@TempDir dir: File) {
+        val content = ByteArray(450_000) { (it % 233).toByte() }
+        serveRanges(content, honourRanges = false)
+        val target = File(dir, "result.mkv.part")
+        CloudApi(base, key).download("$base/result.mkv", target, content.size.toLong(), {}, { false }, 100_000, 2)
+        assertArrayEquals(content, target.readBytes())
+        assertFalse(File(dir, "result.mkv.part.pieces").exists())
+    }
+
     @Test
     fun `cloud jobs use the A+A HQ preset and never collide with phone jobs`() {
         assertEquals("AA_HQ", EnhancedDownloads.CLOUD_PRESET.id)

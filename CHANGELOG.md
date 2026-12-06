@@ -13,6 +13,10 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+### Improved
+- Cloud results download over four connections at once, in pieces, which is faster when one
+  connection cannot use the whole bandwidth. A stopped download still continues where it was.
+
 ## Yomira [1.14.0-beta.3] - 2026-12-06
 
 Cloud episodes now finish in minutes, an optional smoother motion, and a fix for episodes that were

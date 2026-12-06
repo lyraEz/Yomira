@@ -14,10 +14,12 @@ SHA-256 of the file ──POST /v1/jobs──▶ Worker ──D1: job exists? �
                      ◀── uploadUrl ─────┘
 PUT file ───────────────────────────▶ R2 yomira-raw
 POST /v1/jobs/{id}/uploaded ─▶ Worker ──trigger {presigned links}──▶ GET source from R2
-                                                                     ffmpeg + libplacebo (Vulkan)
-GET /v1/jobs/{id} every 15 s ◀─ Worker ◀── progress callbacks ────── Anime4K A+A HQ, 2x
-                                                                     NVENC HEVC, audio/subs copied
-                                                                     PUT result ─▶ R2 yomira-a4k
+                                                                     split into up to 8 pieces
+                                                                     ffmpeg + libplacebo (Vulkan),
+GET /v1/jobs/{id} every 15 s ◀─ Worker ◀── progress callbacks ────── one GPU per piece, in parallel:
+                                                                     Anime4K A+A HQ, 2x, NVENC HEVC
+                                                                     join, audio/subs copied
+                                                                     PUT result in parts ─▶ R2 yomira-a4k
                                  Worker ◀── done ───────────────────┘
 GET result (resumable) ◀──────────────── R2 yomira-a4k (presigned link, no egress fees)
 saved as "<episode>.anime4k.mkv" next to the download
@@ -67,6 +69,26 @@ ffmpeg -init_hw_device vulkan=vk -filter_hw_device vk -i source.mkv \
   is not shown with a different matrix.
 - **Software fallback:** without NVENC the script encodes with libx265 on the CPU. That is correct
   but slow, and the GPU check reports it.
+
+### Several GPUs per episode
+
+On Modal an episode is split into pieces of about 2.5 minutes (`A4K_CHUNK_SECONDS`, at most
+`A4K_MAX_GPUS` = 8 pieces), each run by the command above on its own L4 at the same time, so a
+24-minute episode takes about as long as its longest piece. Nothing about the picture changes:
+same shaders, same encoder settings.
+
+- **Exact frames:** each piece starts on a source keyframe and holds an exact run of frames
+  (`-ss` half a frame before the first one, `-frames:v`), keeping the source's own timestamps
+  (`-copyts`). Pieces are joined with ffmpeg's concat demuxer, each placed where its first frame was
+  in the source; audio, subtitles, fonts and chapters come straight from the source. The script
+  checks that the result has as many frames as the source and that the gap between the first frame
+  and the first audio sample did not move.
+- **Preemption:** Modal may stop a GPU machine at any time and runs the call again elsewhere. Only
+  that piece is redone. The machine that splits, joins and uploads has no GPU and is
+  non-preemptible (CPU and memory billed at 3x, a few cents per episode).
+- **Transfers:** the source is fetched in 64 MB ranges and the result uploaded as an R2 multipart
+  upload, 8 parts at a time; the Worker opens the upload and signs the part links.
+- RunPod and local tests run the same pieces one after another on one GPU.
 
 ## Setting it up from a phone
 
@@ -175,18 +197,20 @@ does not depend on the picture, but their file size will differ.
   $0.75–1.80 per month (10 GB are free). Downloads cost nothing: R2 has no egress fees.
 - **Uploads:** deleted after 3 days.
 - **Workers and D1:** within the Workers paid plan you already have.
-- **Budget:** `MAX_ACTIVE` (2) caps how many episodes run at once, and `MONTHLY_GPU_HOURS` (30)
-  stops new jobs for the month.
+- **Budget:** `MAX_ACTIVE` (2) caps how many episodes run at once, and `MONTHLY_GPU_HOURS` (20)
+  stops new jobs for the month. It counts the time the pieces ran, not the time lost to preemption
+  or container starts, so it is set below the $30 of credit. Set Modal's own spend limit as well:
+  that is the only hard stop.
 
 ## Limits and risks
 
 - **Cold start:** the first job after idle waits for a container (Modal: seconds to a minute;
   RunPod: up to a few minutes on a cold image).
 - **Worker limits:** none in practice. The Worker sends small JSON and never touches video.
-- **File size:** one presigned PUT takes up to 5 GB. The script refuses results above 4.9 GB:
-  lower the limit to 1440p or raise `A4K_CQ`.
+- **File size:** the multipart upload takes up to 7.5 GB (120 parts of 64 MB). Without it (an older
+  Worker), one presigned PUT takes up to 5 GB and the script refuses results above 4.9 GB.
 - **Failure halfway:**
-  - The GPU work restarts from the beginning (minutes).
+  - A preempted GPU redoes its piece only. If a job still fails, asking again starts it over.
   - The phone's upload restarts, but the server keeps a finished upload.
   - The download resumes where it stopped.
 - **Phone playback:** a 2160p HEVC file needs a phone that decodes 4K. Mid-range chips such as the

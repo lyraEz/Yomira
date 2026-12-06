@@ -45,6 +45,9 @@ const STALE_MS = 20 * 60 * 1000;
 const UPLOAD_LINK_S = 6 * 3600;
 const GPU_LINK_S = 24 * 3600;
 const DOWNLOAD_LINK_S = 12 * 3600;
+/** The GPU uploads the result in parts of this size, several at once (R2 wants equal parts). */
+const PART_BYTES = 64 * 1024 * 1024;
+const MAX_PARTS = 120;
 
 type Status = "awaiting_upload" | "queued" | "processing" | "done" | "failed";
 
@@ -253,7 +256,7 @@ async function health(env: Env) {
     provider: env.GPU_PROVIDER,
     jobs: Object.fromEntries(counts.results.map((r) => [r.status, r.n])),
     gpuHoursThisMonth: Math.round((await gpuSecondsThisMonth(env)) / 36) / 100,
-    monthlyGpuHoursLimit: Number(env.MONTHLY_GPU_HOURS ?? 30),
+    monthlyGpuHoursLimit: Number(env.MONTHLY_GPU_HOURS ?? 20),
   };
 }
 
@@ -267,7 +270,7 @@ async function pump(env: Env, fallbackOrigin?: string): Promise<void> {
     if ((active?.n ?? 0) >= maxActive) return;
     const job = await env.DB.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1").first<Job>();
     if (!job) return;
-    const limitHours = Number(env.MONTHLY_GPU_HOURS ?? 30);
+    const limitHours = Number(env.MONTHLY_GPU_HOURS ?? 20);
     if ((await gpuSecondsThisMonth(env)) >= limitHours * 3600) {
       await finish(env, job.id, "failed", { error: `monthly GPU limit of ${limitHours} h reached (MONTHLY_GPU_HOURS)` });
       continue;
@@ -303,7 +306,11 @@ async function dispatch(env: Env, job: Job, origin: string): Promise<void> {
     preset: job.preset,
     maxHeight: job.max_height,
     source,
-    output: { url: await presign(env, "PUT", env.OUT_BUCKET, outKey, GPU_LINK_S), contentType: "video/x-matroska" },
+    output: {
+      url: await presign(env, "PUT", env.OUT_BUCKET, outKey, GPU_LINK_S),
+      contentType: "video/x-matroska",
+      multipart: await startMultipart(env, outKey),
+    },
     callback: { url: `${origin}/v1/gpu`, token: await callbackToken(env, job.id, job.attempts) },
   };
   if (env.GPU_PROVIDER === "runpod") {
@@ -368,6 +375,14 @@ async function gpuCallback(event: "progress" | "done" | "failed", request: Reque
     return json({ ok: true });
   }
   if (event === "done") {
+    if (body.multipart) {
+      const error = await completeMultipart(env, job.out_key ?? outputKey(job), body.multipart);
+      if (error) {
+        await finish(env, job.id, "failed", { error: `could not finish the upload: ${error}`.slice(0, 500) });
+        ctx.waitUntil(pump(env, new URL(request.url).origin));
+        return json({ ok: true });
+      }
+    }
     const head = await r2(env).fetch(objectUrl(env, env.OUT_BUCKET, job.out_key ?? outputKey(job)), { method: "HEAD" });
     if (!head.ok) {
       await finish(env, job.id, "failed", { error: "the GPU said done but the result is not in R2" });
@@ -377,7 +392,14 @@ async function gpuCallback(event: "progress" | "done" | "failed", request: Reque
         width: intOrNull(body.width),
         height: intOrNull(body.height),
         seconds: numOrNull(body.seconds),
-        info: JSON.stringify({ gpu: body.gpu, vulkan: body.vulkan, encoder: body.encoder, sha256: body.sha256 }),
+        info: JSON.stringify({
+          gpu: body.gpu,
+          vulkan: body.vulkan,
+          encoder: body.encoder,
+          sha256: body.sha256,
+          pieces: intOrNull(body.pieces),
+          wallSeconds: numOrNull(body.wallSeconds),
+        }),
       });
       if (job.source_type === "upload") ctx.waitUntil(r2(env).fetch(objectUrl(env, env.RAW_BUCKET, rawKey(job)), { method: "DELETE" }).then(() => {}));
     }
@@ -435,11 +457,68 @@ function objectUrl(env: Env, bucket: string, key: string): string {
   return `${endpoint}/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
 }
 
-async function presign(env: Env, method: "GET" | "PUT", bucket: string, key: string, seconds: number): Promise<string> {
+async function presign(
+  env: Env,
+  method: "GET" | "PUT",
+  bucket: string,
+  key: string,
+  seconds: number,
+  query: Record<string, string> = {},
+): Promise<string> {
   const url = new URL(objectUrl(env, bucket, key));
+  for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
   url.searchParams.set("X-Amz-Expires", String(seconds));
   const signed = await r2(env).sign(new Request(url, { method }), { aws: { signQuery: true } });
   return signed.url;
+}
+
+/** Opens a multipart upload of the result and signs a link per part. Null when R2 refuses, and the
+ * GPU then uses the single upload link. */
+async function startMultipart(env: Env, key: string) {
+  const response = await r2(env).fetch(`${objectUrl(env, env.OUT_BUCKET, key)}?uploads`, {
+    method: "POST",
+    headers: { "Content-Type": "video/x-matroska" },
+  });
+  const uploadId = (await response.text()).match(/<UploadId>([^<]+)<\/UploadId>/)?.[1];
+  if (!response.ok || !uploadId) {
+    console.error("multipart upload not started", response.status);
+    return null;
+  }
+  const partUrls = await Promise.all(
+    Array.from({ length: MAX_PARTS }, (_, i) =>
+      presign(env, "PUT", env.OUT_BUCKET, key, GPU_LINK_S, { partNumber: String(i + 1), uploadId: decodeXml(uploadId) }),
+    ),
+  );
+  return { uploadId: decodeXml(uploadId), partSize: PART_BYTES, partUrls };
+}
+
+/** Joins the parts the GPU uploaded. Returns an error message, or null when R2 has the object. */
+async function completeMultipart(env: Env, key: string, given: unknown): Promise<string | null> {
+  const { uploadId, parts } = (given ?? {}) as { uploadId?: unknown; parts?: unknown };
+  if (typeof uploadId !== "string" || !Array.isArray(parts) || parts.length === 0 || parts.length > MAX_PARTS) {
+    return "bad part list";
+  }
+  const xml = parts
+    .map((p: any, i: number) => {
+      if (Number(p?.partNumber) !== i + 1 || typeof p?.etag !== "string" || !/^"?[0-9A-Za-z-]+"?$/.test(p.etag)) return null;
+      return `<Part><PartNumber>${i + 1}</PartNumber><ETag>${p.etag}</ETag></Part>`;
+    });
+  if (xml.includes(null)) return "bad part list";
+  const url = new URL(objectUrl(env, env.OUT_BUCKET, key));
+  url.searchParams.set("uploadId", uploadId);
+  const response = await r2(env).fetch(url.toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/xml" },
+    body: `<CompleteMultipartUpload>${xml.join("")}</CompleteMultipartUpload>`,
+  });
+  const text = await response.text();
+  // S3 may answer 200 with an error inside.
+  if (!response.ok || text.includes("<Error>")) return `R2 answered ${response.status}: ${text.slice(0, 200)}`;
+  return null;
+}
+
+function decodeXml(text: string): string {
+  return text.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 
 function rawKey(job: Job): string {

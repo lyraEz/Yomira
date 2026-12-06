@@ -13,6 +13,11 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.3] - 2026-12-06
+
+Cloud episodes now finish in minutes, an optional smoother motion, and a fix for episodes that were
+downloaded again.
+
 ### Added
 - Cloud downloads can add smoother motion (48 fps): RIFE frame interpolation after Anime4K, chosen
   per download in the dialog. It costs about twice the GPU time and makes larger files.
@@ -20,6 +25,11 @@ All notable changes to Yomira are listed here. The format follows
 ### Fixed
 - Deleting a cloud-enhanced episode and downloading it again now enhances it again; before, the
   old finished job made the app skip it.
+
+### Other
+- The cloud server splits each episode across several GPUs and joins the pieces frame-exactly, so
+  a 24-minute episode takes about 5 minutes instead of 20. This is a server change (`cloud/`) and
+  works with earlier app versions too.
 
 ## Yomira [1.14.0-beta.2] - 2026-12-06
 

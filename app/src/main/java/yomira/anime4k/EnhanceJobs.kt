@@ -103,17 +103,21 @@ object EnhanceJobs {
 
     /**
      * Adds a job unless the same result is already queued, running or done: the existing one is
-     * returned instead, so nothing is processed twice.
+     * returned instead, so nothing is processed twice. A done job whose file is no longer in the
+     * episode folder (the download was deleted and downloaded again) is replaced by the new one.
      */
     fun add(context: Context, job: EnhanceJob): EnhanceJob {
         load(context)
         synchronized(lock) {
-            _jobs.value.firstOrNull {
+            val existing = _jobs.value.firstOrNull {
                 it.resultKey == job.resultKey &&
                     it.episodeId == job.episodeId &&
                     (it.state.isActive || it.state == JobState.DONE || it.state == JobState.PAUSED)
-            }?.let { return it }
-            _jobs.update { it + job }
+            }
+            if (existing != null && (existing.state != JobState.DONE || EnhancedDownloads.isDelivered(context, existing))) {
+                return existing
+            }
+            _jobs.update { list -> list.filterNot { it.id == existing?.id } + job }
             save(context)
         }
         return job

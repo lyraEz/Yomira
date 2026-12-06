@@ -13,6 +13,14 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+### Added
+- Cloud downloads can add smoother motion (48 fps): RIFE frame interpolation after Anime4K, chosen
+  per download in the dialog. It costs about twice the GPU time and makes larger files.
+
+### Fixed
+- Deleting a cloud-enhanced episode and downloading it again now enhances it again; before, the
+  old finished job made the app skip it.
+
 ## Yomira [1.14.0-beta.2] - 2026-12-06
 
 Anime4K A+A (HQ) on your own cloud server, so the phone downloads episodes that are already

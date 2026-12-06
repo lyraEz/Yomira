@@ -58,6 +58,8 @@ data class EnhanceJob(
     val message: String? = null,
     /** Processed on the cloud server instead of this phone. */
     val cloud: Boolean = false,
+    /** Cloud: smoother motion, RIFE frame interpolation on the server (twice the frame rate). */
+    val smooth: Boolean = false,
     /** Cloud: the job id on the server and the source's SHA-256 (the server's cache key). */
     val cloudId: String? = null,
     val cloudSha256: String? = null,

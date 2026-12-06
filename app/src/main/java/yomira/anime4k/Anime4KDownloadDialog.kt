@@ -19,6 +19,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,8 +50,11 @@ sealed interface DownloadChoice {
     /** Just the file. */
     data object Original : DownloadChoice
 
-    /** Anime4K A+A (HQ) on the cloud server; the phone only sends and downloads. */
-    data object Cloud : DownloadChoice
+    /**
+     * Anime4K A+A (HQ) on the cloud server; the phone only sends and downloads. [smooth] adds RIFE
+     * frame interpolation on the server: twice the frame rate, at most 1080p.
+     */
+    data class Cloud(val smooth: Boolean = false) : DownloadChoice
 
     /** Legacy: processed by this phone's GPU after the download. */
     data class Phone(val enhancer: Enhancer) : DownloadChoice
@@ -73,6 +77,7 @@ fun Anime4KDownloadDialog(
     val phoneAllowed = remember { prefs.enhancedDownloads().get() }
     var selected by remember { mutableStateOf(if (cloudReady) CLOUD else ORIGINAL) }
     var showMore by remember { mutableStateOf(!cloudReady && phoneAllowed) }
+    var smooth by remember { mutableStateOf(prefs.cloudSmooth().get()) }
     val enhanced = selected == PHONE
     var enhancer by remember { mutableStateOf(Enhancer.fromId(prefs.downloadPreset().get()) ?: Enhancer.DEFAULT) }
     val output = remember { OutputSize.fromKey(prefs.outputSize().get()) }
@@ -123,6 +128,9 @@ fun Anime4KDownloadDialog(
                     enabled = cloudReady,
                     onClick = { selected = CLOUD },
                 )
+                if (cloudReady && selected == CLOUD) {
+                    SmoothToggle(checked = smooth, onChange = { smooth = it })
+                }
                 if (cloudReady && episodeCount > 1 && selected == CLOUD) {
                     Text(
                         stringResource(YMR.strings.a4k_download_many_cloud, episodeCount),
@@ -163,9 +171,10 @@ fun Anime4KDownloadDialog(
             TextButton(
                 onClick = {
                     if (enhanced) prefs.downloadPreset().set(enhancer.id)
+                    if (selected == CLOUD) prefs.cloudSmooth().set(smooth)
                     onConfirm(
                         when (selected) {
-                            CLOUD -> DownloadChoice.Cloud
+                            CLOUD -> DownloadChoice.Cloud(smooth)
                             PHONE -> DownloadChoice.Phone(enhancer)
                             else -> DownloadChoice.Original
                         },
@@ -191,6 +200,29 @@ private fun estimateText(context: Context, measuring: Boolean, estimate: Pair<Lo
             Anime4KNotifier.formatDuration(context, hd),
             Anime4KNotifier.formatDuration(context, fullHd),
         )
+    }
+}
+
+/** "Smoother motion (48 fps)": RIFE on the server, with what it costs. */
+@Composable
+private fun SmoothToggle(checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onChange(!checked) }
+            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(YMR.strings.a4k_download_smooth), style = MaterialTheme.typography.titleSmall)
+            Text(
+                stringResource(YMR.strings.a4k_download_smooth_summary),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 

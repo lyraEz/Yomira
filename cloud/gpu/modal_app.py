@@ -5,6 +5,8 @@
 - process: runs one episode on a CPU machine: fetches the source, splits it into pieces, has
   `piece` run Anime4K on them on several GPUs at once, joins the result and uploads it.
 - piece: Anime4K on one piece, on one GPU (L4 by default).
+- smooth_piece: the same plus RIFE frame interpolation (2x), for jobs with "interpolate"; its
+  image adds PyTorch and the RIFE weights, so plain jobs keep the smaller image.
 
 Modal may stop a GPU machine at any time (preemption) and start the call again elsewhere; only that
 piece is redone. The CPU machine is non-preemptible, so the episode itself never starts over.
@@ -28,6 +30,22 @@ gpu_image = (
     .add_local_python_source("enhance")
     .add_local_dir("shaders", "/root/shaders")
 )
+# Practical-RIFE v4.25 weights (MIT), pinned to one revision of a mirror and checked by SHA-256.
+RIFE_WEIGHTS_URL = ("https://huggingface.co/MonsterMMORPG/Practical-RIFE/resolve/"
+                    "4bbe4c19fb5363333cca83b6e82bb65ee02d741b/train_log/flownet.pkl")
+RIFE_WEIGHTS_SHA256 = "6615790efd627772917205db291f51cd392528a157ecbb2ecaeec3bff8eb6de2"
+rife_image = (
+    modal.Image.from_dockerfile("Dockerfile", add_python="3.12")
+    .pip_install("requests==2.32.3", "torch==2.5.1", "numpy==2.1.3")
+    .run_commands(
+        "mkdir -p /opt/rife && python -c \"import urllib.request; "
+        f"urllib.request.urlretrieve('{RIFE_WEIGHTS_URL}', '/opt/rife/flownet.pkl')\" "
+        f"&& echo '{RIFE_WEIGHTS_SHA256}  /opt/rife/flownet.pkl' | sha256sum -c -"
+    )
+    .env({"NVIDIA_DRIVER_CAPABILITIES": "all"})
+    .add_local_python_source("enhance", "rife")
+    .add_local_dir("shaders", "/root/shaders")
+)
 web_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]==0.115.6")
 
 app = modal.App("yomira-a4k")
@@ -38,9 +56,21 @@ volume = modal.Volume.from_name("yomira-a4k-work", create_if_missing=True, versi
 frames_done = modal.Dict.from_name("yomira-a4k-progress", create_if_missing=True)
 
 
-@app.function(image=gpu_image, gpu=GPU, cpu=4.0, memory=8192, timeout=3600, max_containers=MAX_GPUS,
-              volumes={SHARED: volume}, retries=modal.Retries(max_retries=2, initial_delay=5.0))
+PIECE_OPTIONS = dict(gpu=GPU, cpu=4.0, memory=8192, timeout=3600, max_containers=MAX_GPUS,
+                     volumes={SHARED: volume}, retries=modal.Retries(max_retries=2, initial_delay=5.0))
+
+
+@app.function(image=gpu_image, **PIECE_OPTIONS)
 def piece(task: dict) -> dict:
+    return run_piece(task)
+
+
+@app.function(image=rife_image, **PIECE_OPTIONS)
+def smooth_piece(task: dict) -> dict:
+    return run_piece(task)
+
+
+def run_piece(task):
     import enhance
 
     volume.reload()
@@ -84,12 +114,13 @@ def process(job: dict) -> dict:
 
     def run_chunks(tasks, progress):
         volume.commit()  # the source, for the GPUs
+        runner_fn = smooth_piece if job.get("interpolate") else piece
         for task in tasks:
             task["progressKey"] = f"{prefix}:{task['chunk']['index']}"
             frames_done.put(task["progressKey"], 0)
         results = []
         runner = threading.Thread(
-            target=lambda: results.extend(piece.map(tasks, return_exceptions=True)),
+            target=lambda: results.extend(runner_fn.map(tasks, return_exceptions=True)),
             daemon=True,
         )
         runner.start()

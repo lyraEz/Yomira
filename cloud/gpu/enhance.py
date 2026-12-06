@@ -154,7 +154,11 @@ def probe_video(path):
         except (KeyError, TypeError, ValueError):
             return None
 
+    rate = video.get("avg_frame_rate") or video.get("r_frame_rate") or "24000/1001"
+    if not re.match(r"^\d+/[1-9]\d*$", rate) or rate.startswith("0/"):
+        rate = video.get("r_frame_rate") or "24000/1001"
     return {
+        "rate": rate,
         "start": float(info.get("format", {}).get("start_time") or 0),
         "videoStart": start_of(video),
         "audioStart": start_of(audio) if audio else None,
@@ -205,18 +209,101 @@ def encoder_args(use_nvenc):
             "-pix_fmt", "yuv420p", "-x265-params", "log-level=error"]
 
 
-def anime4k_args(shader, out_w, out_h, use_nvenc, color):
-    """(arguments before the input, arguments for the picture) of one Anime4K encode."""
+VULKAN_INPUT = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
+TITLE = "Anime4K v4 A+A (HQ)"
+
+
+def anime4k_filter(shader, out_w, out_h, color):
     tags = ":".join(f"{k}={v}" for k, v in color.items())
     placebo = (
         f"libplacebo=w={out_w}:h={out_h}:custom_shader_path={shader}:"
         f"upscaler=ewa_lanczos:downscaler=ewa_lanczos:format=yuv420p:{tags}"
     )
+    return f"setparams={tags},format=yuv420p,hwupload,{placebo},hwdownload,format=yuv420p"
+
+
+def anime4k_args(shader, out_w, out_h, use_nvenc, color):
+    """(arguments before the input, arguments for the picture) of one Anime4K encode."""
     return (
-        ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"],
-        ["-vf", f"setparams={tags},format=yuv420p,hwupload,{placebo},hwdownload,format=yuv420p",
-         *encoder_args(use_nvenc), "-metadata:s:v:0", "title=Anime4K v4 A+A (HQ)"],
+        VULKAN_INPUT,
+        ["-vf", anime4k_filter(shader, out_w, out_h, color), *encoder_args(use_nvenc), "-metadata:s:v:0", f"title={TITLE}"],
     )
+
+
+# swscale's names for the colour matrices ffprobe reports.
+SWS_MATRIX = {"bt709": "bt709", "smpte170m": "smpte170m", "bt470bg": "bt601", "smpte240m": "smpte240m",
+              "bt2020nc": "bt2020", "bt2020c": "bt2020", "fcc": "fcc"}
+
+
+def doubled_rate(rate):
+    num, _, den = rate.partition("/")
+    return f"{int(num) * 2}/{int(den or 1)}"
+
+
+def interpolated_commands(task, chunk, shader, use_nvenc):
+    """(decoder, encoder): Anime4K frames out as RGB for RIFE, and RIFE's frames back into NVENC."""
+    w, h, color = task["width"], task["height"], task["color"]
+    matrix = SWS_MATRIX.get(color["colorspace"], "bt709")
+    source_chunk = dict(chunk)
+    if chunk["frames"] and chunk["duration"] is not None:
+        source_chunk["frames"] = chunk["frames"] + 1  # the next piece's first frame, to interpolate towards
+    decoder = chunk_command(task["src"], "-", source_chunk, VULKAN_INPUT, [
+        "-vf", f"{anime4k_filter(shader, w, h, color)},scale=in_color_matrix={matrix}:in_range={color['range']},format=rgb24",
+        # Every decoded frame exactly once: a raw stream has no timestamps, and ffmpeg would otherwise
+        # pad it to a constant rate from 0, repeating the first frame and cutting the last ones.
+        "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    ])
+    decoder = [a for a in decoder if a not in ("-progress", "pipe:1", "-nostats")]
+    encoder = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", doubled_rate(task["rate"]), "-i", "-",
+        "-vf", f"scale=out_color_matrix={matrix}:out_range={color['range']},format=yuv420p",
+        *encoder_args(use_nvenc),
+        "-colorspace", color["colorspace"], "-color_primaries", color["color_primaries"],
+        "-color_trc", color["color_trc"], "-color_range", color["range"],
+        "-metadata:s:v:0", f"title={TITLE} + RIFE v4.25 2x",
+        "-progress", "pipe:1", "-nostats", task["dst"],
+    ]
+    return decoder, encoder
+
+
+def run_interpolated(decoder_cmd, encoder_cmd, width, height, frames, on_frames):
+    import rife
+
+    decoder = subprocess.Popen(decoder_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    encoder = subprocess.Popen(encoder_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
+    errors = {"decoder": deque(maxlen=20), "encoder": deque(maxlen=20)}
+    for name, proc in (("decoder", decoder), ("encoder", encoder)):
+        threading.Thread(target=lambda p=proc, n=name: [errors[n].append(l.decode(errors="replace").rstrip()) for l in p.stderr],
+                         daemon=True).start()
+
+    def progress():
+        frame = 0
+        for line in encoder.stdout:
+            key, _, value = line.decode(errors="replace").strip().partition("=")
+            if key == "frame" and value.isdigit():
+                frame = int(value)
+            elif key == "progress":
+                on_frames(frame // 2)
+
+    threading.Thread(target=progress, daemon=True).start()
+    try:
+        written = rife.interpolate_stream(decoder.stdout, encoder.stdin, width, height, frames)
+    except (BrokenPipeError, OSError) as e:
+        written = None
+        log(f"interpolation stopped: {e!r}")
+    finally:
+        try:
+            encoder.stdin.close()
+        except OSError:
+            pass
+    decoder.stdout.close()
+    if decoder.poll() is None:
+        decoder.terminate()  # it may still hold the extra frame nobody reads
+    decoder.wait()
+    if encoder.wait() != 0 or written is None:
+        raise JobError("ffmpeg failed: " + " | ".join(list(errors["encoder"])[-4:] + list(errors["decoder"])[-4:]))
+    return written
 
 
 # --- Splitting an episode across GPUs ---------------------------------------------------------
@@ -269,7 +356,7 @@ def plan_chunks(src, info, max_chunks, chunk_seconds):
         if i is not None and i > starts[-1]:
             starts.append(i)
     if len(starts) == 1:
-        return whole
+        return [{"index": 0, "ss": None, "frames": len(times), "startPts": times[0], "duration": None}]
     chunks = []
     file_start = info["start"]
     for n, first in enumerate(starts):
@@ -360,13 +447,21 @@ def encode_chunk(task, on_frames=None):
     if shader is None:
         raise JobError(f"unknown preset {task['preset']}")
     chunk = task["chunk"]
-    input_args, video_args = anime4k_args(shader, task["width"], task["height"], machine["nvenc"], task["color"])
-    cmd = chunk_command(task["src"], task["dst"], chunk, input_args, video_args)
-    log(" ".join(cmd))
-    process_video(cmd, on_frames or (lambda frames: None))
+    on_frames = on_frames or (lambda frames: None)
+    expected = chunk["frames"]
+    if task.get("interpolate"):
+        decoder, encoder = interpolated_commands(task, chunk, shader, machine["nvenc"])
+        log(" ".join(decoder) + " | rife | " + " ".join(encoder))
+        run_interpolated(decoder, encoder, task["width"], task["height"], chunk["frames"], on_frames)
+        expected = expected and 2 * expected
+    else:
+        input_args, video_args = anime4k_args(shader, task["width"], task["height"], machine["nvenc"], task["color"])
+        cmd = chunk_command(task["src"], task["dst"], chunk, input_args, video_args)
+        log(" ".join(cmd))
+        process_video(cmd, on_frames)
     made = count_frames(task["dst"])
-    if chunk["frames"] and made != chunk["frames"]:
-        raise JobError(f"piece {chunk['index']} has {made} frames, expected {chunk['frames']}")
+    if expected and made != expected:
+        raise JobError(f"piece {chunk['index']} has {made} frames, expected {expected}")
     return {"index": chunk["index"], "frames": made, "seconds": round(time.time() - started, 1),
             "encoder": "hevc_nvenc" if machine["nvenc"] else "libx265", "gpu": machine["gpu"],
             "vulkan": machine["vulkan"]}
@@ -615,8 +710,10 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
         chunks = plan_chunks(src, info, max_chunks, float(os.environ.get("A4K_CHUNK_SECONDS", "150")))
         frames = sum(c["frames"] for c in chunks) if chunks[0]["frames"] else None
         log(f"{len(chunks)} pieces: {[c['frames'] for c in chunks]}")
+        interpolate = bool(job.get("interpolate"))
         tasks = [{"src": src, "dst": os.path.join(shared, f"piece-{c['index']:03d}.mkv"), "chunk": c,
-                  "preset": preset, "width": out_w, "height": out_h, "color": info["color"]} for c in chunks]
+                  "preset": preset, "width": out_w, "height": out_h, "color": info["color"],
+                  "interpolate": interpolate, "rate": info["rate"]} for c in chunks]
 
         reporter.send("progress", stage="processing", progress=0, width=out_w, height=out_h)
         processing = time.time()
@@ -628,7 +725,7 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
 
         dst = os.path.join(local, "output.mkv")
         assemble(src, info, chunks, [t["dst"] for t in tasks], dst, local)
-        check_result(info, dst, out_w, out_h, frames)
+        check_result(info, dst, out_w, out_h, frames and (2 * frames if interpolate else frames))
         size = os.path.getsize(dst)
 
         reporter.send("progress", stage="uploading", progress=1)

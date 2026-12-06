@@ -155,7 +155,10 @@ class CloudApiTest {
         serveRanges(content)
         val target = File(dir, "result.mkv.part").apply {
             writeBytes(ByteArray(content.size))
-            java.io.RandomAccessFile(this, "rw").use { it.seek(100_000); it.write(content, 100_000, 100_000) }
+            java.io.RandomAccessFile(this, "rw").use {
+                it.seek(100_000)
+                it.write(content, 100_000, 100_000)
+            }
         }
         File(dir, "result.mkv.part.pieces").writeText("1\n")
         CloudApi(base, key).download("$base/result.mkv", target, content.size.toLong(), {}, { false }, 100_000, 2)

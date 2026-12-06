@@ -8,16 +8,26 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import logcat.LogPriority
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import tachiyomi.core.common.util.system.logcat
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /** A job on the cloud server, as GET /v1/jobs/{id} returns it (cloud/worker/src/index.ts). */
 @Serializable
@@ -65,6 +75,9 @@ class CloudApi(baseUrl: String, key: String) {
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
+
+    // One TCP connection per piece: over HTTP/2 the pieces would share a single connection.
+    private val pieceClient = client.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build()
 
     fun create(sha256: String, size: Long, extension: String, maxHeight: Int, title: String, smooth: Boolean = false): CloudJob {
         val body = buildJsonObject {
@@ -134,8 +147,116 @@ class CloudApi(baseUrl: String, key: String) {
         }
     }
 
-    /** Downloads the result to [target], continuing a partial file where it stopped. */
-    fun download(url: String, target: File, total: Long?, progress: (Long) -> Unit, stopped: () -> Boolean) {
+    /**
+     * Downloads the result to [target], continuing a partial download where it stopped. With a known
+     * size the file comes in pieces over [connections] connections at once, which is faster when a
+     * single connection cannot fill the phone's bandwidth. A side file lists the pieces written.
+     */
+    fun download(
+        url: String,
+        target: File,
+        total: Long?,
+        progress: (Long) -> Unit,
+        stopped: () -> Boolean,
+        pieceBytes: Long = PIECE_BYTES,
+        connections: Int = CONNECTIONS,
+    ) {
+        if (total == null || total <= pieceBytes) return downloadStream(url, target, total, progress, stopped)
+        try {
+            downloadPieces(url, target, total, progress, stopped, pieceBytes, connections)
+        } catch (e: RangesIgnored) {
+            logcat(LogPriority.WARN) { "Cloud Anime4K: ${e.message}, downloading over one connection" }
+            piecesFile(target).delete()
+            target.delete()
+            downloadStream(url, target, total, progress, stopped)
+        }
+    }
+
+    private fun piecesFile(target: File) = File(target.path + ".pieces")
+
+    private fun downloadPieces(
+        url: String,
+        target: File,
+        total: Long,
+        progress: (Long) -> Unit,
+        stopped: () -> Boolean,
+        pieceBytes: Long,
+        connections: Int,
+    ) {
+        val count = ((total + pieceBytes - 1) / pieceBytes).toInt()
+        fun size(index: Int) = minOf(total, (index + 1) * pieceBytes) - index * pieceBytes
+        val listFile = piecesFile(target)
+        val done = mutableSetOf<Int>()
+        if (listFile.exists()) {
+            listFile.readLines().mapNotNullTo(done) { line -> line.trim().toIntOrNull()?.takeIf { it in 0 until count } }
+        } else {
+            // No list: either nothing yet, or a file from a one-connection download, whose first
+            // bytes are in order. The list is written before the file is extended to its full size,
+            // so a full-size file without a list is always complete.
+            val have = target.length()
+            if (have == total) return
+            (0 until count).filterTo(done) { (it + 1) * pieceBytes <= have }
+            listFile.writeText(done.joinToString("") { "$it\n" })
+        }
+        val left = ConcurrentLinkedQueue((0 until count).filterNot { it in done })
+        val bytes = AtomicLong(done.sumOf { size(it) })
+        val failure = AtomicReference<Throwable?>()
+        val calls = ConcurrentHashMap.newKeySet<Call>()
+        fun fail(e: Throwable) {
+            if (failure.compareAndSet(null, e)) calls.forEach { it.cancel() }
+        }
+        RandomAccessFile(target, "rw").use { file ->
+            if (file.length() != total) file.setLength(total)
+            val channel = file.channel
+            val workers = List(minOf(connections, left.size)) { n ->
+                thread(name = "cloud-download-$n") {
+                    try {
+                        while (failure.get() == null) {
+                            val index = left.poll() ?: break
+                            val start = index * pieceBytes
+                            val end = start + size(index) - 1
+                            val call = pieceClient.newCall(Request.Builder().url(url).header("Range", "bytes=$start-$end").build())
+                            calls += call
+                            if (failure.get() != null) call.cancel()
+                            call.execute().use { response ->
+                                if (!response.isSuccessful) throw CloudHttpError(response.code, "download refused")
+                                if (response.code != 206) throw RangesIgnored()
+                                var position = start
+                                val buffer = ByteArray(256 * 1024)
+                                response.body.byteStream().use { input ->
+                                    while (position <= end) {
+                                        val read = input.read(buffer, 0, minOf(buffer.size.toLong(), end + 1 - position).toInt())
+                                        if (read < 0) break
+                                        val chunk = ByteBuffer.wrap(buffer, 0, read)
+                                        while (chunk.hasRemaining()) position += channel.write(chunk, position)
+                                        bytes.addAndGet(read.toLong())
+                                    }
+                                }
+                                if (position != end + 1) throw IOException("piece $index of the result is incomplete")
+                            }
+                            calls -= call
+                            synchronized(listFile) { listFile.appendText("$index\n") }
+                        }
+                    } catch (e: Throwable) {
+                        fail(e)
+                    }
+                }
+            }
+            while (workers.any { it.isAlive }) {
+                workers.first { it.isAlive }.join(500)
+                progress(bytes.get())
+                if (stopped()) fail(TransferStopped())
+            }
+        }
+        failure.get()?.let { throw it }
+        if (target.length() != total) throw IOException("download incomplete: ${target.length()} of $total bytes")
+        listFile.delete()
+        progress(total)
+    }
+
+    private class RangesIgnored : IOException("the server ignored the range request")
+
+    private fun downloadStream(url: String, target: File, total: Long?, progress: (Long) -> Unit, stopped: () -> Boolean) {
         val have = target.length()
         if (total != null && have == total) return
         val request = Request.Builder().url(url).apply { if (have > 0) header("Range", "bytes=$have-") }.build()
@@ -160,5 +281,10 @@ class CloudApi(baseUrl: String, key: String) {
             }
         }
         if (total != null && target.length() != total) throw IOException("download incomplete: ${target.length()} of $total bytes")
+    }
+
+    companion object {
+        const val PIECE_BYTES = 16L shl 20
+        const val CONNECTIONS = 4
     }
 }

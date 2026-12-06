@@ -20,8 +20,9 @@ GPU_PROVIDER = "modal"
 MAX_ACTIVE = "2"
 # Tries per job when the GPU goes silent (container killed, timeout).
 MAX_ATTEMPTS = "2"
-# New jobs stop starting once the GPU time of the month reaches this many hours.
-MONTHLY_GPU_HOURS = "30"
+# New jobs stop starting once the GPU time of the month reaches this many hours. 20 h of L4 is about
+# $25 on Modal with the CPU and memory that go with it, under the $30 of monthly credit on Starter.
+MONTHLY_GPU_HOURS = "20"
 
 # Secrets (wrangler secret put NAME, or the deploy workflow):
 #   API_KEYS              keys the app sends, comma-separated (at least 16 characters each)

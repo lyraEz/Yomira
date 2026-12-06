@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -30,7 +31,7 @@ SHADERS = {
 }
 NVIDIA_ICD = "/etc/vulkan/icd.d/nvidia_icd.json"
 NVIDIA_EGL_ICD = "/tmp/nvidia_egl_icd.json"
-MAX_OUTPUT_BYTES = 4_900_000_000  # one presigned PUT to R2 takes at most 5 GB
+MAX_OUTPUT_BYTES = 4_900_000_000  # one presigned PUT to R2 takes at most 5 GB (without multipart)
 PROGRESS_EVERY_S = 15
 
 
@@ -145,7 +146,18 @@ def probe_video(path):
     fps = float(num) / float(den or 1) if float(den or 1) else 23.976
     duration = float(video.get("duration") or info.get("format", {}).get("duration") or 0)
     frames = int(video.get("nb_frames") or 0) or int(round(duration * fps))
+    audio = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
+
+    def start_of(stream):
+        try:
+            return float(stream["start_time"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
     return {
+        "start": float(info.get("format", {}).get("start_time") or 0),
+        "videoStart": start_of(video),
+        "audioStart": start_of(audio) if audio else None,
         "width": int(video["width"]),
         "height": int(video["height"]),
         "fps": fps,
@@ -193,26 +205,207 @@ def encoder_args(use_nvenc):
             "-pix_fmt", "yuv420p", "-x265-params", "log-level=error"]
 
 
-def enhance_command(src, dst, shader, out_w, out_h, use_nvenc, color):
+def anime4k_args(shader, out_w, out_h, use_nvenc, color):
+    """(arguments before the input, arguments for the picture) of one Anime4K encode."""
     tags = ":".join(f"{k}={v}" for k, v in color.items())
     placebo = (
         f"libplacebo=w={out_w}:h={out_h}:custom_shader_path={shader}:"
         f"upscaler=ewa_lanczos:downscaler=ewa_lanczos:format=yuv420p:{tags}"
     )
-    return [
+    return (
+        ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"],
+        ["-vf", f"setparams={tags},format=yuv420p,hwupload,{placebo},hwdownload,format=yuv420p",
+         *encoder_args(use_nvenc), "-metadata:s:v:0", "title=Anime4K v4 A+A (HQ)"],
+    )
+
+
+# --- Splitting an episode across GPUs ---------------------------------------------------------
+#
+# Each piece starts on a keyframe and holds an exact run of the source's frames, so the pieces
+# together hold every frame once. A piece keeps the source's own timestamps (-copyts); when the
+# pieces are joined, each is placed where its first frame was in the source, so nothing drifts.
+
+def video_timestamps(src):
+    """Presentation times of every video packet, in display order, and the keyframe times; None when
+    the container does not give a time to every packet (then the episode is not split)."""
+    result = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
+                  "-of", "csv=p=0", src], timeout=900)
+    if result.returncode != 0:
+        return None
+    times, keys = [], []
+    for line in result.stdout.splitlines():
+        pts, _, flags = line.partition(",")
+        try:
+            t = float(pts)
+        except ValueError:
+            return None
+        times.append(t)
+        if "K" in flags:
+            keys.append(t)
+    if len(times) < 2 or not keys:
+        return None
+    times.sort()
+    return times, sorted(set(keys))
+
+
+def plan_chunks(src, info, max_chunks, chunk_seconds):
+    """Pieces as [{index, ss, frames, startPts, duration}]. ss is the input seek (None for the first
+    piece), duration the source time the piece covers (None for the last). One piece when the
+    episode is short or its timestamps are unusable."""
+    whole = [{"index": 0, "ss": None, "frames": None, "startPts": None, "duration": None}]
+    stamps = video_timestamps(src)
+    if stamps is None:
+        log("no usable timestamps: the episode is processed in one piece")
+        return whole
+    times, keys = stamps
+    span = times[-1] - times[0]
+    count = max(1, min(max_chunks, int(round(span / chunk_seconds))))
+    starts = [0]
+    index_of = {t: i for i, t in enumerate(times)}
+    for k in range(1, count):
+        target = times[0] + span * k / count
+        key = min(keys, key=lambda t: abs(t - target))
+        i = index_of.get(key)
+        if i is not None and i > starts[-1]:
+            starts.append(i)
+    if len(starts) == 1:
+        return whole
+    chunks = []
+    file_start = info["start"]
+    for n, first in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(times)
+        # Half a frame before the first frame, so rounding cannot drop it or keep the one before.
+        ss = None if first == 0 else max(0.0, times[first] - file_start - (times[first] - times[first - 1]) / 2)
+        chunks.append({
+            "index": n,
+            "ss": None if ss is None else round(ss, 6),
+            "frames": end - first,
+            "startPts": times[first],
+            "duration": None if end == len(times) else round(times[end] - times[first], 6),
+        })
+    return chunks
+
+
+def chunk_command(src, dst, chunk, input_args, video_args):
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", *input_args]
+    if chunk["ss"] is not None:
+        cmd += ["-ss", f"{chunk['ss']:.6f}"]
+    cmd += ["-copyts", "-i", src, "-map", "0:v:0"]
+    if chunk["frames"]:
+        cmd += ["-frames:v", str(chunk["frames"])]
+    return cmd + [*video_args, "-an", "-sn", "-dn", "-progress", "pipe:1", "-nostats", dst]
+
+
+def assemble(src, info, chunks, pieces, dst, workdir):
+    """Joins the pieces' pictures and puts back the source's audio, subtitles, fonts and chapters."""
+    listing = os.path.join(workdir, "pieces.txt")
+    with open(listing, "w") as f:
+        f.write("ffconcat version 1.0\n")
+        for chunk, piece in zip(chunks, pieces):
+            f.write("file '" + piece.replace("'", "'\\''") + "'\n")
+            if chunk["duration"] is not None:
+                f.write(f"duration {chunk['duration']:.6f}\n")
+    # The joined picture starts at 0; in the source it starts this long after the file does.
+    offset = max(0.0, (info["videoStart"] or 0) - info["start"])
+    result = run([
         "ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error",
-        "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk",
-        "-i", src,
-        # Picture: first video stream. Audio, subtitles and fonts (ASS) are copied untouched.
-        "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?",
-        "-map_metadata", "0", "-map_chapters", "0",
-        "-vf", f"setparams={tags},format=yuv420p,hwupload,{placebo},hwdownload,format=yuv420p",
-        *encoder_args(use_nvenc),
-        "-c:a", "copy", "-c:s", "copy", "-c:t", "copy",
-        "-metadata:s:v:0", "title=Anime4K v4 A+A (HQ)",
-        "-progress", "pipe:1", "-nostats",
-        dst,
-    ]
+        "-itsoffset", f"{offset:.6f}", "-f", "concat", "-safe", "0", "-i", listing, "-i", src,
+        "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map", "1:t?",
+        "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", dst,
+    ], timeout=3600)
+    if result.returncode != 0:
+        raise JobError("could not join the pieces: " + result.stderr.strip()[-300:])
+
+
+def check_result(src_info, dst, out_w, out_h, frames):
+    result = probe_video(dst)
+    if (result["width"], result["height"]) != (out_w, out_h):
+        raise JobError(f"output is {result['width']}x{result['height']}, expected {out_w}x{out_h}")
+    if src_info["duration"] and abs(result["duration"] - src_info["duration"]) > 2:
+        raise JobError(f"output lasts {result['duration']:.1f}s, the source {src_info['duration']:.1f}s")
+    counted = count_frames(dst)
+    if frames and counted != frames:
+        raise JobError(f"output has {counted} frames, the source {frames}")
+    # Picture against sound: the gap between the first frame and the first audio must not move.
+    if None not in (src_info["videoStart"], src_info["audioStart"], result["videoStart"], result["audioStart"]):
+        before = src_info["videoStart"] - src_info["audioStart"]
+        after = result["videoStart"] - result["audioStart"]
+        if abs(after - before) > 1.5 / src_info["fps"]:
+            raise JobError(f"picture and sound drifted: {before:+.3f}s in the source, {after:+.3f}s in the output")
+    return result
+
+
+def count_frames(path):
+    result = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                  "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path], timeout=900)
+    digits = result.stdout.strip().split(",")[0]
+    return int(digits) if digits.isdigit() else None
+
+
+_machine = None
+
+
+def encode_chunk(task, on_frames=None):
+    """Runs Anime4K on one piece (what every GPU does). Returns the piece's numbers."""
+    global _machine
+    started = time.time()
+    if _machine is None:
+        _machine = probe_machine()
+        log(f"machine: {_machine}")
+    machine = _machine
+    if not machine["vulkanIsGpu"] and os.environ.get("A4K_ALLOW_SOFTWARE") != "1":
+        raise JobError("this GPU has no Vulkan (the provider did not give the container the graphics "
+                       f"driver); Anime4K cannot run here. Details: {machine}")
+    shader = SHADERS.get(task["preset"])
+    if shader is None:
+        raise JobError(f"unknown preset {task['preset']}")
+    chunk = task["chunk"]
+    input_args, video_args = anime4k_args(shader, task["width"], task["height"], machine["nvenc"], task["color"])
+    cmd = chunk_command(task["src"], task["dst"], chunk, input_args, video_args)
+    log(" ".join(cmd))
+    process_video(cmd, on_frames or (lambda frames: None))
+    made = count_frames(task["dst"])
+    if chunk["frames"] and made != chunk["frames"]:
+        raise JobError(f"piece {chunk['index']} has {made} frames, expected {chunk['frames']}")
+    return {"index": chunk["index"], "frames": made, "seconds": round(time.time() - started, 1),
+            "encoder": "hevc_nvenc" if machine["nvenc"] else "libx265", "gpu": machine["gpu"],
+            "vulkan": machine["vulkan"]}
+
+
+def run_chunks_here(tasks, progress):
+    """One GPU, one piece after another (RunPod and local tests). Modal runs them in parallel."""
+    results = []
+    for task in tasks:
+        index = task["chunk"]["index"]
+        results.append(encode_chunk(task, lambda frames, i=index: progress(i, frames)))
+    return results
+
+
+class ChunkProgress:
+    """Adds up the frames done on every GPU and reports the whole episode's progress."""
+
+    def __init__(self, reporter, total_frames):
+        self.reporter = reporter
+        self.total = total_frames
+        self.done = {}
+        self.started = time.time()
+        self.last_sent = 0.0
+        self.lock = threading.Lock()
+
+    def __call__(self, index, frames):
+        with self.lock:
+            self.done[index] = frames
+            now = time.time()
+            if now - self.last_sent < PROGRESS_EVERY_S:
+                return
+            self.last_sent = now
+            frames_done = sum(self.done.values())
+        elapsed = now - self.started
+        fps = frames_done / elapsed if elapsed > 0 else 0
+        progress = min(frames_done / self.total, 1.0) if self.total else 0
+        eta = int((self.total - frames_done) / fps) if fps > 0 and self.total else None
+        self.reporter.send("progress", stage="processing", progress=round(progress, 4), fps=round(fps, 2),
+                           etaSeconds=eta)
 
 
 # --- Network ----------------------------------------------------------------------------------
@@ -262,7 +455,51 @@ class Reporter:
         return None
 
 
+RANGE_BYTES = 64 << 20
+PARALLEL = 8
+
+
+def source_size(url):
+    try:
+        response = requests.get(url, headers={"Range": "bytes=0-0"}, timeout=60)
+        if response.status_code == 206:
+            return int(response.headers["Content-Range"].rpartition("/")[2])
+    except (requests.RequestException, KeyError, ValueError) as e:
+        log(f"could not learn the source size: {e}")
+    return None
+
+
 def download(url, dest):
+    """Several ranges at once: one stream from R2 is far slower than the machine's link."""
+    size = source_size(url)
+    if not size or size <= RANGE_BYTES:
+        return download_whole(url, dest)
+    with open(dest, "wb") as f:
+        f.truncate(size)
+    fd = os.open(dest, os.O_WRONLY)
+
+    def fetch(offset):
+        end = min(offset + RANGE_BYTES, size) - 1
+        for attempt in range(4):
+            try:
+                response = requests.get(url, headers={"Range": f"bytes={offset}-{end}"}, timeout=120)
+                if response.status_code == 206 and len(response.content) == end - offset + 1:
+                    os.pwrite(fd, response.content, offset)
+                    return
+                log(f"range {offset}: status {response.status_code}, {len(response.content)} bytes")
+            except requests.RequestException as e:
+                log(f"range {offset} failed ({attempt + 1}/4): {e}")
+            time.sleep(3 * (attempt + 1))
+        raise JobError("could not download the source")
+
+    try:
+        with ThreadPoolExecutor(PARALLEL) as pool:
+            list(pool.map(fetch, range(0, size, RANGE_BYTES)))
+    finally:
+        os.close(fd)
+
+
+def download_whole(url, dest):
     for attempt in range(3):
         try:
             with requests.get(url, stream=True, timeout=60) as response:
@@ -309,6 +546,37 @@ def upload(url, path, content_type):
     raise JobError("could not upload the result")
 
 
+def upload_parts(multipart, path):
+    """R2 multipart upload with the part links the Worker signed; returns what completes it.
+    Every part but the last has the same size, as R2 requires."""
+    size = os.path.getsize(path)
+    part_size = int(multipart["partSize"])
+    urls = multipart["partUrls"]
+    count = -(-size // part_size)
+    if count > len(urls):
+        raise JobError(f"the result is {size / 1e9:.1f} GB, more than the upload allows; lower maxHeight")
+    fd = os.open(path, os.O_RDONLY)
+
+    def put(number):
+        data = os.pread(fd, part_size, (number - 1) * part_size)
+        for attempt in range(4):
+            try:
+                response = requests.put(urls[number - 1], data=data, timeout=300)
+                if response.ok and response.headers.get("ETag"):
+                    return {"partNumber": number, "etag": response.headers["ETag"]}
+                log(f"part {number}: status {response.status_code} {response.text[:200]}")
+            except requests.RequestException as e:
+                log(f"part {number} failed ({attempt + 1}/4): {e}")
+            time.sleep(3 * (attempt + 1))
+        raise JobError("could not upload the result")
+
+    try:
+        with ThreadPoolExecutor(PARALLEL) as pool:
+            return list(pool.map(put, range(1, count + 1)))
+    finally:
+        os.close(fd)
+
+
 def sha256_of(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -319,58 +587,67 @@ def sha256_of(path):
 
 # --- The job ----------------------------------------------------------------------------------
 
-def run_job(job):
+def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
+    """Processes one episode. run_chunks(tasks, progress) runs Anime4K on the pieces and returns
+    their numbers; the pieces are read and written under shared_dir, which every GPU must see."""
     reporter = Reporter(job)
     started = time.time()
-    work = tempfile.mkdtemp(prefix="a4k-")
+    local = tempfile.mkdtemp(prefix="a4k-")
+    shared = tempfile.mkdtemp(prefix=f"{job['id']}-{job.get('attempt', 1)}-", dir=shared_dir) if shared_dir else local
     try:
         preset = job.get("preset", "AA_HQ")
-        shader = SHADERS.get(preset)
-        if shader is None:
+        if preset not in SHADERS:
             raise JobError(f"unknown preset {preset}")
 
-        reporter.send("progress", stage="starting", progress=0)
-        machine = probe_machine()
-        log(f"machine: {machine}")
-        if not machine["vulkanIsGpu"] and os.environ.get("A4K_ALLOW_SOFTWARE") != "1":
-            raise JobError("this GPU has no Vulkan (the provider did not give the container the graphics "
-                           f"driver); Anime4K cannot run here. Details: {machine}")
-        use_nvenc = machine["nvenc"]
-        if not use_nvenc:
-            log("NVENC unavailable: encoding with libx265 on the CPU (slow)")
-
-        src = os.path.join(work, "source.mkv")
         reporter.send("progress", stage="downloading", progress=0)
         source = job["source"]
+        src = os.path.join(shared, "source.mkv")
         if source.get("type") == "url":
             fetch_url_source(source, src)
         else:
             download(source["url"], src)
         info = probe_video(src)
-        log(f"source: {info}")
+        log(f"source: {info} ({time.time() - started:.0f}s)")
 
         out_w, out_h = target_size(info["width"], info["height"], int(job.get("maxHeight", 2160)))
-        dst = os.path.join(work, "output.mkv")
-        cmd = enhance_command(src, dst, shader, out_w, out_h, use_nvenc, info["color"])
-        log(" ".join(cmd))
-        reporter.send("progress", stage="processing", progress=0, width=out_w, height=out_h)
-        process_video(cmd, info["frames"], reporter)
+        if max_chunks is None:
+            max_chunks = int(os.environ.get("A4K_MAX_CHUNKS", "8"))
+        chunks = plan_chunks(src, info, max_chunks, float(os.environ.get("A4K_CHUNK_SECONDS", "150")))
+        frames = sum(c["frames"] for c in chunks) if chunks[0]["frames"] else None
+        log(f"{len(chunks)} pieces: {[c['frames'] for c in chunks]}")
+        tasks = [{"src": src, "dst": os.path.join(shared, f"piece-{c['index']:03d}.mkv"), "chunk": c,
+                  "preset": preset, "width": out_w, "height": out_h, "color": info["color"]} for c in chunks]
 
-        result = probe_video(dst)
-        if (result["width"], result["height"]) != (out_w, out_h):
-            raise JobError(f"output is {result['width']}x{result['height']}, expected {out_w}x{out_h}")
-        if info["duration"] and abs(result["duration"] - info["duration"]) > 2:
-            raise JobError(f"output lasts {result['duration']:.1f}s, the source {info['duration']:.1f}s")
+        reporter.send("progress", stage="processing", progress=0, width=out_w, height=out_h)
+        processing = time.time()
+        results = run_chunks(tasks, ChunkProgress(reporter, frames or info["frames"]))
+        encoders = {r["encoder"] for r in results}
+        if len(encoders) != 1:
+            raise JobError(f"the pieces were encoded differently ({sorted(encoders)}); not joining them")
+        log(f"pieces done in {time.time() - processing:.0f}s: {results}")
+
+        dst = os.path.join(local, "output.mkv")
+        assemble(src, info, chunks, [t["dst"] for t in tasks], dst, local)
+        check_result(info, dst, out_w, out_h, frames)
         size = os.path.getsize(dst)
-        if size > MAX_OUTPUT_BYTES:
-            raise JobError(f"the result is {size / 1e9:.1f} GB, more than one upload allows; lower maxHeight")
 
         reporter.send("progress", stage="uploading", progress=1)
-        upload(job["output"]["url"], dst, job["output"].get("contentType", "video/x-matroska"))
-        reporter.send("done", size=size, width=out_w, height=out_h, sha256=sha256_of(dst),
-                      seconds=round(time.time() - started, 1), encoder="hevc_nvenc" if use_nvenc else "libx265",
-                      gpu=machine["gpu"], vulkan=machine["vulkan"])
-        return {"ok": True, "size": size, "width": out_w, "height": out_h}
+        uploading = time.time()
+        output = job["output"]
+        multipart = output.get("multipart")
+        if multipart:
+            completion = {"uploadId": multipart["uploadId"], "parts": upload_parts(multipart, dst)}
+        else:
+            if size > MAX_OUTPUT_BYTES:
+                raise JobError(f"the result is {size / 1e9:.1f} GB, more than one upload allows; lower maxHeight")
+            upload(output["url"], dst, output.get("contentType", "video/x-matroska"))
+            completion = None
+        log(f"uploaded {size / 1e9:.2f} GB in {time.time() - uploading:.0f}s")
+        gpu_seconds = round(sum(r["seconds"] for r in results), 1)
+        reporter.send("done", size=size, width=out_w, height=out_h, sha256=sha256_of(dst), multipart=completion,
+                      seconds=gpu_seconds, wallSeconds=round(time.time() - started, 1), pieces=len(results),
+                      encoder=encoders.pop(), gpu=results[0]["gpu"], vulkan=results[0]["vulkan"])
+        return {"ok": True, "size": size, "width": out_w, "height": out_h, "gpuSeconds": gpu_seconds}
     except JobError as e:
         log(f"failed: {e}")
         reporter.send("failed", error=str(e)[:1000])
@@ -381,30 +658,22 @@ def run_job(job):
         raise
     finally:
         reporter.close()
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(local, ignore_errors=True)
+        shutil.rmtree(shared, ignore_errors=True)
 
 
-def process_video(cmd, total_frames, reporter):
+def process_video(cmd, on_frames):
+    """Runs one ffmpeg, calling on_frames(frames written so far) about every second."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     errors = deque(maxlen=40)
     threading.Thread(target=lambda: [errors.append(line.rstrip()) for line in proc.stderr], daemon=True).start()
-    started = time.time()
-    last_sent = 0.0
     frame = 0
     for line in proc.stdout:
         key, _, value = line.strip().partition("=")
         if key == "frame" and value.isdigit():
             frame = int(value)
         elif key == "progress":
-            now = time.time()
-            if now - last_sent >= PROGRESS_EVERY_S or value == "end":
-                last_sent = now
-                elapsed = now - started
-                fps = frame / elapsed if elapsed > 0 else 0
-                progress = min(frame / total_frames, 1.0) if total_frames else 0
-                eta = int((total_frames - frame) / fps) if fps > 0 and total_frames else None
-                reporter.send("progress", stage="processing", progress=round(progress, 4), fps=round(fps, 2),
-                              etaSeconds=eta)
+            on_frames(frame)
     if proc.wait() != 0:
         raise JobError("ffmpeg failed: " + " | ".join(list(errors)[-6:]))
 

@@ -133,7 +133,7 @@ jobs:
           /tmp/venv/bin/pip install -q modal==1.7.0
           /tmp/venv/bin/modal secret create yomira-a4k "TRIGGER_TOKEN=$A4K_TRIGGER_TOKEN" --force
           /tmp/venv/bin/modal deploy modal_app.py | tee /tmp/modal.log
-          url=$(grep -oE 'https://[a-z0-9-]+--yomira-a4k-trigger[a-z0-9-]*\.modal\.run' /tmp/modal.log | head -1)
+          url=$(grep -oE 'https://[a-z0-9-]+--yomira-a4k-trigger[a-z0-9-]*(\.[a-z0-9-]+)*\.modal\.run' /tmp/modal.log | head -1)
           if [ -z "$url" ]; then echo "::error::Could not find the trigger URL in the Modal output"; exit 1; fi
           echo "trigger_url=$url" >> "$GITHUB_OUTPUT"
           echo "::notice::Modal trigger URL (the Worker's GPU_TRIGGER_URL): $url"

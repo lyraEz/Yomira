@@ -11,11 +11,13 @@ on:
       - '**.md'
       - 'docs/**'
       - 'website/**'
+      - 'cloud/**'
   pull_request:
     paths-ignore:
       - '**.md'
       - 'docs/**'
       - 'website/**'
+      - 'cloud/**'
   workflow_dispatch:
 
 concurrency:

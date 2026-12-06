@@ -1,0 +1,36 @@
+name = "yomira-a4k"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# Every 10 minutes: retry jobs whose GPU went silent and start queued ones.
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "yomira-a4k"
+# Filled in by the deploy workflow (or paste the id shown by `wrangler d1 create yomira-a4k`).
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+RAW_BUCKET = "yomira-raw"
+OUT_BUCKET = "yomira-a4k"
+GPU_PROVIDER = "modal"
+# At most this many episodes on the GPU at once; the rest wait in line.
+MAX_ACTIVE = "2"
+# Tries per job when the GPU goes silent (container killed, timeout).
+MAX_ATTEMPTS = "2"
+# New jobs stop starting once the GPU time of the month reaches this many hours.
+MONTHLY_GPU_HOURS = "30"
+
+# Secrets (wrangler secret put NAME, or the deploy workflow):
+#   API_KEYS              keys the app sends, comma-separated (at least 16 characters each)
+#   R2_ACCOUNT_ID         Cloudflare account id
+#   R2_ACCESS_KEY_ID      R2 API token (Object Read & Write on yomira-raw and yomira-a4k)
+#   R2_SECRET_ACCESS_KEY
+#   CALLBACK_SECRET       any long random string
+#   GPU_TRIGGER_URL       Modal: URL of the "trigger" endpoint
+#   TRIGGER_TOKEN         Modal: same value as TRIGGER_TOKEN in the Modal secret "yomira-a4k"
+#   RUNPOD_API_KEY        RunPod only
+#   RUNPOD_ENDPOINT_ID    RunPod only
+#   PUBLIC_URL            this Worker's URL, e.g. https://yomira-a4k.<you>.workers.dev

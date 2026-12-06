@@ -1498,7 +1498,7 @@ class AnimeScreenModel(
         dismissDialog()
         val ids = episodes.map { it.id }
         when (choice) {
-            is yomira.anime4k.DownloadChoice.Cloud -> yomira.anime4k.EnhancedDownloads.requestCloud(ids)
+            is yomira.anime4k.DownloadChoice.Cloud -> yomira.anime4k.EnhancedDownloads.requestCloud(ids, choice.smooth)
             is yomira.anime4k.DownloadChoice.Phone -> yomira.anime4k.EnhancedDownloads.request(ids, choice.enhancer)
             is yomira.anime4k.DownloadChoice.Original -> ids.forEach { yomira.anime4k.EnhancedDownloads.forget(it) }
         }

@@ -90,6 +90,28 @@ same shaders, same encoder settings.
   upload, 8 parts at a time; the Worker opens the upload and signs the part links.
 - RunPod and local tests run the same pieces one after another on one GPU.
 
+### Smoother motion (optional, 2x frame rate)
+
+The download dialog offers "Smoother motion (48 fps)" when the cloud is chosen. Off by default, and
+the automatic download setting never turns it on. With it, each piece runs on `smooth_piece`, whose
+image adds PyTorch and the RIFE v4.25 weights (Practical-RIFE, MIT, pinned and checked by SHA-256):
+
+```
+ffmpeg (Anime4K A+A HQ, RGB frames) → RIFE v4.25 (fp16, one new frame between each pair) → ffmpeg (NVENC, 2x rate)
+```
+
+- Every source frame is kept as is; RIFE only adds the frames in between, so the result has exactly
+  twice as many frames and the server checks that. Each piece also decodes the next piece's first
+  frame, so the frame across a seam is interpolated like any other.
+- **Scene cuts:** when two frames differ too much (`A4K_RIFE_CUT`, 0.18), the in-between frame
+  repeats the first one instead of morphing one shot into the next.
+- **Output:** capped at 1080p, since the extra frames double the encoding work and the file size.
+- **Measured on L4:** about 17 source frames per second per GPU, roughly 100 GPU-seconds per minute
+  of video, so ≈ $0.70 per 24-minute episode instead of ≈ $0.40, and about 4.6 GB per episode at
+  the same encoder settings.
+- Interpolation invents frames: fast or complex motion can show warping. It is a separate cached
+  result (`AA_HQ+RIFE2X`), so the plain version of the same episode stays as it was.
+
 ## Setting it up from a phone
 
 Everything runs from the GitHub website (the mobile app cannot start workflows) and the

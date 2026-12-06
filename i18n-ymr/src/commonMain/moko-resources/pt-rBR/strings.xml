@@ -689,6 +689,8 @@
     <string name="a4k_cloud_stage_downloading">Baixando o resultado %1$d%%</string>
     <string name="a4k_download_cloud">Anime4K A+A (HQ) no servidor</string>
     <string name="a4k_download_cloud_summary">Recomendado. Processado numa GPU e baixado pronto para assistir: minutos por episódio, na hora se já foi processado. O celular não faz nada pesado.</string>
+    <string name="a4k_download_smooth">Movimento mais fluido (48 fps)</string>
+    <string name="a4k_download_smooth_summary">Cria quadros intermediários no servidor (RIFE). Cerca do dobro do tempo de servidor e um arquivo cerca de duas vezes maior, até 1080p. Efeitos rápidos e textos na tela podem borrar.</string>
     <string name="a4k_download_cloud_off">Configure o seu servidor na nuvem em Configurações → Anime4K e IA leve para usar.</string>
     <string name="a4k_download_many_cloud">%1$d episódios: cada um é enviado ao terminar de baixar; o servidor processa dois por vez</string>
     <string name="a4k_download_more">Outras opções</string>

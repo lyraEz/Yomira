@@ -66,10 +66,11 @@ class CloudApi(baseUrl: String, key: String) {
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 
-    fun create(sha256: String, size: Long, extension: String, maxHeight: Int, title: String): CloudJob {
+    fun create(sha256: String, size: Long, extension: String, maxHeight: Int, title: String, smooth: Boolean = false): CloudJob {
         val body = buildJsonObject {
             put("preset", "AA_HQ")
             put("maxHeight", maxHeight)
+            if (smooth) put("interpolate", true)
             put("title", title)
             putJsonObject("source") {
                 put("type", "upload")

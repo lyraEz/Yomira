@@ -74,7 +74,8 @@ class CloudEnhanceWorker(context: Context, params: WorkerParameters) : Coroutine
             }
 
             val title = "${job.animeTitle} · ${job.episodeName}"
-            var remote = api.create(sha, size, job.videoExtension(), job.output.toIntOrNull() ?: prefs.cloudMaxHeight().get(), title)
+            val maxHeight = job.output.toIntOrNull() ?: prefs.cloudMaxHeight().get()
+            var remote = api.create(sha, size, job.videoExtension(), maxHeight, title, job.smooth)
             update(job.id) { it.copy(cloudId = remote.id, state = JobState.PROCESSING) }
 
             if (remote.status == "awaiting_upload") {

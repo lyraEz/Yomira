@@ -40,6 +40,9 @@ class Anime4KPreferences(private val store: PreferenceStore = Injekt.get()) {
     /** Height limit of cloud results: 1440 by default; 2160 only for phones that decode 4K. */
     fun cloudMaxHeight() = store.getInt("yomira_a4k_cloud_max_height", 1440)
 
+    /** Last choice of "Smoother motion" in the download dialog (RIFE on the server). Off by default. */
+    fun cloudSmooth() = store.getBoolean("yomira_a4k_cloud_smooth", false)
+
     /** Send and fetch only on Wi-Fi: an episode means about 0.3 GB up and 0.5-1 GB down. */
     fun cloudWifiOnly() = store.getBoolean("yomira_a4k_cloud_wifi", true)
 

@@ -25,6 +25,10 @@ object EnhancedDownloads {
     val CLOUD_PRESET: Enhancer = Anime4KPreset(Anime4KMode.AA, EnhanceQuality.HIGH)
 
     private const val CLOUD = "CLOUD"
+    private const val CLOUD_SMOOTH = "CLOUD_SMOOTH"
+
+    /** Smoother motion doubles the frame rate: kept at 1080p, which mid-range phones decode at 48 fps. */
+    const val SMOOTH_MAX_HEIGHT = 1080
 
     private fun store(): PreferenceStore = Injekt.get()
 
@@ -34,8 +38,9 @@ object EnhancedDownloads {
     /** Remembers the choice made when the download was started. */
     fun request(episodeIds: Collection<Long>, preset: Enhancer) = remember(episodeIds, preset.id)
 
-    /** The episodes go to the cloud server once downloaded. */
-    fun requestCloud(episodeIds: Collection<Long>) = remember(episodeIds, CLOUD)
+    /** The episodes go to the cloud server once downloaded, with smoother motion if asked. */
+    fun requestCloud(episodeIds: Collection<Long>, smooth: Boolean = false) =
+        remember(episodeIds, if (smooth) CLOUD_SMOOTH else CLOUD)
 
     private fun remember(episodeIds: Collection<Long>, value: String) {
         val ids = episodeIds.map { it.toString() }.toSet()
@@ -55,8 +60,10 @@ object EnhancedDownloads {
     fun onDownloaded(context: Context, anime: Anime, episode: Episode, episodeDir: UniFile?) {
         val prefs = Anime4KPreferences()
         val choice = requested(episode.id)
+        // Smoother motion only when chosen in the dialog: the automatic setting never adds its cost.
+        val smooth = choice == CLOUD_SMOOTH
         val cloud = if (choice != null) {
-            choice == CLOUD
+            choice == CLOUD || smooth
         } else {
             prefs.downloadChoice().get() == "cloud" && prefs.cloudConfigured()
         }
@@ -70,7 +77,7 @@ object EnhancedDownloads {
         val dir = episodeDir ?: return
         val video = originalVideo(dir) ?: return
         val job = if (cloud) {
-            cloudJob(anime, episode, video, dir, prefs.cloudMaxHeight().get())
+            cloudJob(anime, episode, video, dir, prefs.cloudMaxHeight().get(), smooth)
         } else {
             phoneJob(anime, episode, video, dir, preset, prefs.settings(preset.id))
         }
@@ -78,7 +85,7 @@ object EnhancedDownloads {
         Anime4KQueue.kick(context)
     }
 
-    private fun cloudJob(anime: Anime, episode: Episode, video: UniFile, dir: UniFile, maxHeight: Int) = EnhanceJob(
+    private fun cloudJob(anime: Anime, episode: Episode, video: UniFile, dir: UniFile, maxHeight: Int, smooth: Boolean) = EnhanceJob(
         id = EnhanceJobs.newId(),
         animeId = anime.id,
         episodeId = episode.id,
@@ -87,13 +94,14 @@ object EnhancedDownloads {
         animeTitle = anime.title,
         episodeName = episode.name,
         presetId = CLOUD_PRESET.id,
-        output = maxHeight.toString(),
+        output = (if (smooth) minOf(maxHeight, SMOOTH_MAX_HEIGHT) else maxHeight).toString(),
         codec = OutputCodec.HEVC.key,
-        quality = CLOUD,
+        quality = if (smooth) CLOUD_SMOOTH else CLOUD,
         sourceUri = video.uri.toString(),
         targetDir = dir.uri.toString(),
         videoBaseName = video.name.orEmpty().substringBeforeLast('.'),
         cloud = true,
+        smooth = smooth,
     )
 
     private fun phoneJob(anime: Anime, episode: Episode, video: UniFile, dir: UniFile, preset: Enhancer, settings: ExportSettings) =

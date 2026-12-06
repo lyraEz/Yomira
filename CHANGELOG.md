@@ -13,6 +13,11 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.2] - 2026-12-06
+
+Anime4K A+A (HQ) on your own cloud server, so the phone downloads episodes that are already
+enhanced. A beta: the server side still has to be checked on a real GPU (docs/CLOUD_ANIME4K.md).
+
 ### Added
 - Anime4K A+A (HQ) on your own cloud server: the official mpv preset runs on a rented GPU (Modal or
   RunPod) through Cloudflare, and the episode comes back as a normal video that plays with no

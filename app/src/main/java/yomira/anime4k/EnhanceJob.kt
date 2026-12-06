@@ -56,12 +56,21 @@ data class EnhanceJob(
     val totalSegments: Int = 0,
     val secondsPerFrame: Double? = null,
     val message: String? = null,
+    /** Processed on the cloud server instead of this phone. */
+    val cloud: Boolean = false,
+    /** Cloud: the job id on the server and the source's SHA-256 (the server's cache key). */
+    val cloudId: String? = null,
+    val cloudSha256: String? = null,
+    /** Cloud: what the job is doing (CloudStage) and the server's estimate of the time left. */
+    val stage: String? = null,
+    val etaSeconds: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
     val progress: Float get() = if (totalFrames > 0) (doneFrames.toFloat() / totalFrames).coerceIn(0f, 1f) else 0f
 
-    val remainingSeconds: Long? get() = secondsPerFrame?.let { ((totalFrames - doneFrames).coerceAtLeast(0) * it).toLong() }
+    val remainingSeconds: Long? get() = etaSeconds
+        ?: secondsPerFrame?.let { ((totalFrames - doneFrames).coerceAtLeast(0) * it).toLong() }
 
     val preset: Enhancer get() = Enhancer.fromId(presetId) ?: Enhancer.DEFAULT
 

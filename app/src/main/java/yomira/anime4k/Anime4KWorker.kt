@@ -37,7 +37,7 @@ class Anime4KWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         EnhanceJobs.load(context)
         EnhanceJobs.prune(context)
         if (!Anime4KNative.available) {
-            EnhanceJobs.jobs.value.filter { it.state.isActive }.forEach { job ->
+            EnhanceJobs.jobs.value.filter { it.state.isActive && !it.cloud }.forEach { job ->
                 EnhanceJobs.update(context, job.id) { it.copy(state = JobState.FAILED, message = context.stringResource(YMR.strings.a4k_error_engine)) }
             }
             return Result.failure()

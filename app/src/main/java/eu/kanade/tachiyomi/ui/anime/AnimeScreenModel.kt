@@ -1461,7 +1461,7 @@ class AnimeScreenModel(
         when (action) {
             EpisodeDownloadAction.START -> {
                 // Enhanced Downloads asks "Original or Anime4K" first
-                if (yomira.anime4k.Anime4KPreferences().let { it.enhancedDownloads().get() && it.downloadChoice().get() == "ask" }) {
+                if (yomira.anime4k.Anime4KPreferences().asksOnDownload()) {
                     updateSuccessState { it.copySuccess(dialog = Dialog.Anime4KDownload(items.map { item -> item.episode })) }
                     return
                 }
@@ -1485,7 +1485,7 @@ class AnimeScreenModel(
         }
         // Enhanced Downloads asks "Original or Anime4K" first
         if (episodesToDownload.isNotEmpty() &&
-            yomira.anime4k.Anime4KPreferences().let { it.enhancedDownloads().get() && it.downloadChoice().get() == "ask" }
+            yomira.anime4k.Anime4KPreferences().asksOnDownload()
         ) {
             updateSuccessState { it.copySuccess(dialog = Dialog.Anime4KDownload(episodesToDownload)) }
             return
@@ -1493,10 +1493,15 @@ class AnimeScreenModel(
         if (episodesToDownload.isNotEmpty()) startDownload(episodesToDownload, false)
     }
 
-    // the choice from the Enhanced Downloads dialog: null downloads the original only
-    fun startAnime4KDownload(episodes: List<Episode>, preset: yomira.anime4k.Enhancer?) {
+    // the choice from the download dialog: original, Anime4K A+A on the cloud server, or this phone (legacy)
+    fun startAnime4KDownload(episodes: List<Episode>, choice: yomira.anime4k.DownloadChoice) {
         dismissDialog()
-        if (preset != null) yomira.anime4k.EnhancedDownloads.request(episodes.map { it.id }, preset)
+        val ids = episodes.map { it.id }
+        when (choice) {
+            is yomira.anime4k.DownloadChoice.Cloud -> yomira.anime4k.EnhancedDownloads.requestCloud(ids)
+            is yomira.anime4k.DownloadChoice.Phone -> yomira.anime4k.EnhancedDownloads.request(ids, choice.enhancer)
+            is yomira.anime4k.DownloadChoice.Original -> ids.forEach { yomira.anime4k.EnhancedDownloads.forget(it) }
+        }
         startDownload(episodes, false)
     }
 

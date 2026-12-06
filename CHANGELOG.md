@@ -11,6 +11,26 @@ All notable changes to Yomira are listed here. The format follows
 - `Fixed` for bug fixes.
 - `Other` for technical notes (left out of the release text).
 
+## Unreleased
+
+### Added
+- Anime4K A+A (HQ) on your own cloud server: the official mpv preset runs on a rented GPU (Modal or
+  RunPod) through Cloudflare, and the episode comes back as a normal video that plays with no
+  shaders. Each result is kept and reused, so an episode is processed once. Set it up with
+  docs/CLOUD_ANIME4K.md, then add the server in Settings → Anime4K and light AI.
+- The download dialog offers Original, Anime4K A+A (HQ) on the server (recommended) and, under
+  "Other options", processing on this phone. The processing queue shows each cloud step: sending,
+  waiting in line, on the server with the time left, and downloading.
+
+### Changed
+- Processing on the phone is now the legacy option: it stays available, off the main path and
+  with a warning, and existing jobs and settings keep working.
+
+### Other
+- `cloud/`: the Worker (API, D1 jobs, presigned R2 links, retries, monthly budget), the GPU job
+  (ffmpeg + libplacebo + NVENC, Dockerfile, Modal app, RunPod handler) and a local end-to-end test.
+  The "Cloud enhancement" workflow checks it and deploys it.
+
 ## Yomira [1.14.0-beta.1] - 2026-10-30
 
 Faster enhanced downloads, a Lite quality, and light AI in downloads and in the player. A beta:

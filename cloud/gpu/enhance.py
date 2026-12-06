@@ -29,6 +29,7 @@ SHADERS = {
     "AA_HQ": os.path.join(HERE, "shaders", "anime4k-v4-aa-hq.glsl"),
 }
 NVIDIA_ICD = "/etc/vulkan/icd.d/nvidia_icd.json"
+NVIDIA_EGL_ICD = "/tmp/nvidia_egl_icd.json"
 MAX_OUTPUT_BYTES = 4_900_000_000  # one presigned PUT to R2 takes at most 5 GB
 PROGRESS_EVERY_S = 15
 
@@ -80,6 +81,22 @@ def install_nvidia_icd():
     return True
 
 
+def use_nvidia_egl_icd():
+    """Points the Vulkan loader at NVIDIA's EGL library instead of the GLX one.
+
+    Under gVisor (Modal) the GLX library loads but hands out no vkCreateInstance, so the loader finds
+    no driver; the same driver reached through libEGL_nvidia works. Every later ffmpeg inherits it.
+    """
+    if "libEGL_nvidia.so.0" not in run(["ldconfig", "-p"]).stdout:
+        return False
+    with open(NVIDIA_EGL_ICD, "w") as f:
+        json.dump({"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_nvidia.so.0", "api_version": "1.3"}}, f)
+    os.environ["VK_DRIVER_FILES"] = NVIDIA_EGL_ICD
+    os.environ["VK_ICD_FILENAMES"] = NVIDIA_EGL_ICD
+    log("using the NVIDIA Vulkan driver through libEGL_nvidia")
+    return True
+
+
 def is_software(device):
     return device is None or "llvmpipe" in device.lower() or "lavapipe" in device.lower()
 
@@ -101,6 +118,8 @@ def nvenc_works():
 def probe_machine():
     device = vulkan_device()
     if is_software(device) and install_nvidia_icd():
+        device = vulkan_device()
+    if is_software(device) and use_nvidia_egl_icd():
         device = vulkan_device()
     return {
         "gpu": gpu_name(),

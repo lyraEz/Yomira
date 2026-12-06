@@ -132,6 +132,10 @@ This is the main risk. libplacebo needs Vulkan, and serverless GPU containers of
 CUDA part of the NVIDIA driver (`NVIDIA_DRIVER_CAPABILITIES=compute,utility`):
 - the image asks for `all`;
 - the script adds the NVIDIA ICD file itself when `libGLX_nvidia.so.0` is present;
+- when the loader still finds no driver, it points the loader at `libEGL_nvidia.so.0` instead. Modal
+  needs this: under its sandbox (gVisor) the GLX library loads but gives no `vkCreateInstance`, while
+  the same driver through EGL works (checked on an L4: `vulkaninfo` lists the NVIDIA L4, and the A+A
+  HQ chain runs);
 - the probe shows whether that was enough.
 
 If neither Modal nor RunPod gives a Vulkan device:
@@ -159,6 +163,12 @@ below assume 15–30% on L4 and 15–30% on T4, plus decode, copies and NVENC.
 | 1080p → 2160p episode | ≈ 15–35 min → $0.26–0.60 | ≈ 35–70 min → $0.50–1.00 |
 | 100 episodes (720p) | $14–32 | $21–42 |
 | Covered by Modal's $30/month | ≈ 90–200 episodes | ≈ 70–140 episodes |
+
+**Measured on Modal's L4:** a one-minute 720p clip (1,438 frames) ran at about 46 frames per second
+through A+A HQ to 1440p with NVENC, 43 GPU-seconds for the whole job. At that speed a 24-minute
+episode takes about 13 minutes, **≈ $0.24**, and the $30 of the month covers about 125 episodes. The
+clip was a synthetic test pattern; real episodes should run at a similar speed, since the shader work
+does not depend on the picture, but their file size will differ.
 
 - **L4 is the default.** It is faster and also cheaper per episode.
 - **R2:** results are 0.5–1.2 GB per 1440p episode, so 100 episodes take 50–120 GB, about

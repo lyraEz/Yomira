@@ -4,22 +4,25 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
 
-/** Starts and controls the Anime4K worker. Every screen goes through here. */
+/** Starts and controls the Anime4K workers (this phone's and the cloud's). Every screen goes through here. */
 object Anime4KQueue {
 
     const val WORK_NAME = "yomira-anime4k"
+    const val CLOUD_WORK_NAME = "yomira-anime4k-cloud"
 
     /** True while the player is open; with "prioritize the player" processing waits for it to close. */
     @Volatile var playerOpen = false
         private set
 
-    /** Starts the worker if it is not running. The constraints follow the settings. */
+    /** Starts the workers that have something to do. The constraints follow the settings. */
     fun kick(context: Context) {
         EnhanceJobs.load(context)
+        kickCloud(context)
         if (EnhanceJobs.next() == null) return
         val prefs = Anime4KPreferences()
         // Jobs work on downloaded files, so no network is needed.
@@ -34,6 +37,22 @@ object Anime4KQueue {
             .addTag(WORK_NAME)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Cloud jobs only need the network (Wi-Fi by default): no charger, no GPU, no heat. */
+    private fun kickCloud(context: Context) {
+        if (EnhanceJobs.next(cloud = true) == null) return
+        val wifiOnly = Anime4KPreferences().cloudWifiOnly().get()
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiresStorageNotLow(true)
+            .build()
+        val request = OneTimeWorkRequestBuilder<CloudEnhanceWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+            .addTag(CLOUD_WORK_NAME)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(CLOUD_WORK_NAME, ExistingWorkPolicy.KEEP, request)
     }
 
     fun pause(context: Context, id: String) {

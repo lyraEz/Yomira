@@ -19,6 +19,7 @@ object Anime4KNotifier {
 
     const val CHANNEL = "yomira_anime4k"
     const val ID_PROGRESS = -2601
+    const val ID_CLOUD_PROGRESS = -2602
     private const val ID_RESULT_BASE = -2700
 
     private fun ensureChannel(context: Context) {
@@ -36,7 +37,7 @@ object Anime4KNotifier {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun foreground(context: Context, job: EnhanceJob?): ForegroundInfo {
+    fun foreground(context: Context, job: EnhanceJob?, id: Int = ID_PROGRESS): ForegroundInfo {
         ensureChannel(context)
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_splash_logo)
@@ -58,17 +59,18 @@ object Anime4KNotifier {
             Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             else -> 0
         }
-        return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(ID_PROGRESS, notification, type) else ForegroundInfo(ID_PROGRESS, notification)
+        return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(id, notification, type) else ForegroundInfo(id, notification)
     }
 
     fun update(context: Context, job: EnhanceJob) {
-        runCatching { NotificationManagerCompat.from(context).notify(ID_PROGRESS, foreground(context, job).notification) }
+        val id = if (job.cloud) ID_CLOUD_PROGRESS else ID_PROGRESS
+        runCatching { NotificationManagerCompat.from(context).notify(id, foreground(context, job, id).notification) }
     }
 
     fun result(context: Context, job: EnhanceJob) {
         ensureChannel(context)
         val text = when (job.state) {
-            JobState.DONE -> context.stringResource(YMR.strings.a4k_notify_done, job.preset.displayName(context))
+            JobState.DONE -> context.stringResource(YMR.strings.a4k_notify_done, job.label(context))
             else -> context.stringResource(YMR.strings.a4k_notify_failed, job.message.orEmpty())
         }
         val notification = NotificationCompat.Builder(context, CHANNEL)
@@ -85,6 +87,8 @@ object Anime4KNotifier {
     fun describe(context: Context, job: EnhanceJob): String {
         val percent = (job.progress * 100).toInt()
         val eta = job.remainingSeconds?.let { formatDuration(context, it) }
+        // Cloud jobs describe their own stage (sending, on the server, downloading).
+        if (job.cloud && job.state == JobState.PROCESSING && job.message != null) return job.message
         return when (job.state) {
             JobState.QUEUED -> context.stringResource(YMR.strings.a4k_state_queued)
             JobState.PROCESSING -> if (eta != null) {
@@ -109,4 +113,10 @@ object Anime4KNotifier {
             context.stringResource(YMR.strings.a4k_minutes, minutes.coerceAtLeast(1).toInt())
         }
     }
+}
+
+/** "Anime4K A+A · High", with "· cloud" for jobs processed on the server. */
+fun EnhanceJob.label(context: Context): String {
+    val name = preset.displayName(context)
+    return if (cloud) context.stringResource(YMR.strings.a4k_cloud_label, name) else name
 }

@@ -5,20 +5,26 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.screen.SearchableSettings
+import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.presentation.core.i18n.stringResource
 import yomira.i18n.YMR
 import tachiyomi.presentation.core.util.collectAsState as collectPref
 
-/** Settings → Anime4K: Enhanced Downloads and how processing runs. */
+/** Settings → Anime4K: the cloud server, Enhanced Downloads on this phone (legacy) and how they run. */
 object SettingsAnime4KScreen : SearchableSettings {
 
     @ReadOnlyComposable
@@ -30,6 +36,10 @@ object SettingsAnime4KScreen : SearchableSettings {
         val prefs = remember { Anime4KPreferences() }
         val navigator = LocalNavigator.currentOrThrow
         val downloads by prefs.enhancedDownloads().collectPref()
+        val cloudUrl by prefs.cloudUrl().collectPref()
+        val cloudKey by prefs.cloudKey().collectPref()
+        val context = LocalContext.current
+        val scope = rememberCoroutineScope()
         val jobs by EnhanceJobs.jobs.collectAsState()
         val presets = presetEntries()
         val outputs = persistentMapOf(
@@ -53,21 +63,73 @@ object SettingsAnime4KScreen : SearchableSettings {
                 ).toImmutableList(),
             ),
             Preference.PreferenceGroup(
-                title = stringResource(YMR.strings.a4k_group_downloads),
+                title = stringResource(YMR.strings.a4k_group_cloud),
                 preferenceItems = listOf(
+                    Preference.PreferenceItem.InfoPreference(stringResource(YMR.strings.a4k_cloud_info)),
+                    Preference.PreferenceItem.EditTextPreference(
+                        pref = prefs.cloudUrl(),
+                        title = stringResource(YMR.strings.a4k_cloud_url),
+                        subtitle = cloudUrl.ifBlank { stringResource(YMR.strings.a4k_cloud_unset) },
+                        onValueChanged = { value ->
+                            val ok = value.isBlank() || value.trim().startsWith("https://") || value.trim().startsWith("http://")
+                            if (!ok) context.toast(YMR.strings.a4k_cloud_url_invalid)
+                            ok
+                        },
+                    ),
+                    Preference.PreferenceItem.EditTextPreference(
+                        pref = prefs.cloudKey(),
+                        title = stringResource(YMR.strings.a4k_cloud_key),
+                        subtitle = stringResource(if (cloudKey.length >= 16) YMR.strings.a4k_cloud_key_set else YMR.strings.a4k_cloud_unset),
+                        onValueChanged = { value ->
+                            val ok = value.isBlank() || value.trim().length >= 16
+                            if (!ok) context.toast(YMR.strings.a4k_cloud_key_short)
+                            ok
+                        },
+                    ),
+                    Preference.PreferenceItem.ListPreference(
+                        pref = prefs.cloudMaxHeight(),
+                        title = stringResource(YMR.strings.a4k_cloud_max_height),
+                        entries = persistentMapOf(
+                            1440 to stringResource(YMR.strings.a4k_cloud_1440),
+                            2160 to stringResource(YMR.strings.a4k_cloud_2160),
+                        ),
+                    ),
                     Preference.PreferenceItem.SwitchPreference(
-                        pref = prefs.enhancedDownloads(),
-                        title = stringResource(YMR.strings.a4k_downloads_enabled),
-                        subtitle = stringResource(YMR.strings.a4k_downloads_enabled_summary),
+                        pref = prefs.cloudWifiOnly(),
+                        title = stringResource(YMR.strings.a4k_cloud_wifi),
+                        subtitle = stringResource(YMR.strings.a4k_cloud_wifi_summary),
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = stringResource(YMR.strings.a4k_cloud_test),
+                        enabled = cloudUrl.isNotBlank() && cloudKey.length >= 16,
+                        onClick = {
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching { CloudApi(prefs.cloudUrl().get(), prefs.cloudKey().get()).health() }
+                                }
+                                result.onSuccess { context.toast(context.stringResource(YMR.strings.a4k_cloud_test_ok, it.take(160))) }
+                                    .onFailure { context.toast(context.stringResource(YMR.strings.a4k_cloud_test_failed, it.message.orEmpty())) }
+                            }
+                        },
                     ),
                     Preference.PreferenceItem.ListPreference(
                         pref = prefs.downloadChoice(),
                         title = stringResource(YMR.strings.a4k_downloads_choice),
                         entries = persistentMapOf(
                             "ask" to stringResource(YMR.strings.a4k_downloads_choice_ask),
+                            "cloud" to stringResource(YMR.strings.a4k_downloads_choice_cloud),
                             "always" to stringResource(YMR.strings.a4k_downloads_choice_always),
                         ),
-                        enabled = downloads,
+                    ),
+                ).toImmutableList(),
+            ),
+            Preference.PreferenceGroup(
+                title = stringResource(YMR.strings.a4k_group_downloads),
+                preferenceItems = listOf(
+                    Preference.PreferenceItem.SwitchPreference(
+                        pref = prefs.enhancedDownloads(),
+                        title = stringResource(YMR.strings.a4k_downloads_enabled),
+                        subtitle = stringResource(YMR.strings.a4k_downloads_enabled_summary),
                     ),
                     Preference.PreferenceItem.ListPreference(
                         pref = prefs.downloadPreset(),

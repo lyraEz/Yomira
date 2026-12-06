@@ -21,39 +21,83 @@ object EnhancedDownloads {
 
     const val ENHANCED_SUFFIX = ".anime4k"
 
+    /** What the cloud server runs: the official Anime4K v4 A+A (HQ) preset. */
+    val CLOUD_PRESET: Enhancer = Anime4KPreset(Anime4KMode.AA, EnhanceQuality.HIGH)
+
+    private const val CLOUD = "CLOUD"
+
     private fun store(): PreferenceStore = Injekt.get()
 
     /** Episode ids waiting for their download to finish, with the preset chosen for them. */
     private fun requests() = store().getStringSet("yomira_a4k_requests", emptySet())
 
     /** Remembers the choice made when the download was started. */
-    fun request(episodeIds: Collection<Long>, preset: Enhancer) {
+    fun request(episodeIds: Collection<Long>, preset: Enhancer) = remember(episodeIds, preset.id)
+
+    /** The episodes go to the cloud server once downloaded. */
+    fun requestCloud(episodeIds: Collection<Long>) = remember(episodeIds, CLOUD)
+
+    private fun remember(episodeIds: Collection<Long>, value: String) {
         val ids = episodeIds.map { it.toString() }.toSet()
         val others = requests().get().filterNot { it.substringBefore('=') in ids }
-        requests().set(others.toSet() + ids.map { "$it=${preset.id}" })
+        requests().set(others.toSet() + ids.map { "$it=$value" })
     }
 
     fun forget(episodeId: Long) {
         requests().set(requests().get().filterNot { it.substringBefore('=') == episodeId.toString() }.toSet())
     }
 
-    private fun requested(episodeId: Long): Enhancer? = requests().get()
+    private fun requested(episodeId: Long): String? = requests().get()
         .firstOrNull { it.substringBefore('=') == episodeId.toString() }
-        ?.let { Enhancer.fromId(it.substringAfter('=')) }
+        ?.substringAfter('=')
 
     /** Called by the downloader when an episode is in its folder. Queues the processing if asked. */
     fun onDownloaded(context: Context, anime: Anime, episode: Episode, episodeDir: UniFile?) {
         val prefs = Anime4KPreferences()
-        val preset = requested(episode.id)
-            ?: Enhancer.fromId(prefs.downloadPreset().get())?.takeIf {
-                prefs.enhancedDownloads().get() && prefs.downloadChoice().get() == "always"
-            }
-            ?: return
+        val choice = requested(episode.id)
+        val cloud = if (choice != null) {
+            choice == CLOUD
+        } else {
+            prefs.downloadChoice().get() == "cloud" && prefs.cloudConfigured()
+        }
+        val preset = when {
+            cloud -> CLOUD_PRESET
+            choice != null -> Enhancer.fromId(choice)
+            prefs.enhancedDownloads().get() && prefs.downloadChoice().get() == "always" -> Enhancer.fromId(prefs.downloadPreset().get())
+            else -> null
+        } ?: return
         forget(episode.id)
         val dir = episodeDir ?: return
         val video = originalVideo(dir) ?: return
-        val settings = prefs.settings(preset.id)
-        val job = EnhanceJob(
+        val job = if (cloud) {
+            cloudJob(anime, episode, video, dir, prefs.cloudMaxHeight().get())
+        } else {
+            phoneJob(anime, episode, video, dir, preset, prefs.settings(preset.id))
+        }
+        EnhanceJobs.add(context, job)
+        Anime4KQueue.kick(context)
+    }
+
+    private fun cloudJob(anime: Anime, episode: Episode, video: UniFile, dir: UniFile, maxHeight: Int) = EnhanceJob(
+        id = EnhanceJobs.newId(),
+        animeId = anime.id,
+        episodeId = episode.id,
+        sourceId = anime.source,
+        episodeUrl = episode.url,
+        animeTitle = anime.title,
+        episodeName = episode.name,
+        presetId = CLOUD_PRESET.id,
+        output = maxHeight.toString(),
+        codec = OutputCodec.HEVC.key,
+        quality = CLOUD,
+        sourceUri = video.uri.toString(),
+        targetDir = dir.uri.toString(),
+        videoBaseName = video.name.orEmpty().substringBeforeLast('.'),
+        cloud = true,
+    )
+
+    private fun phoneJob(anime: Anime, episode: Episode, video: UniFile, dir: UniFile, preset: Enhancer, settings: ExportSettings) =
+        EnhanceJob(
             id = EnhanceJobs.newId(),
             animeId = anime.id,
             episodeId = episode.id,
@@ -69,9 +113,6 @@ object EnhancedDownloads {
             targetDir = dir.uri.toString(),
             videoBaseName = video.name.orEmpty().substringBeforeLast('.'),
         )
-        EnhanceJobs.add(context, job)
-        Anime4KQueue.kick(context)
-    }
 
     /** The downloaded video that is not an Anime4K result. */
     fun originalVideo(dir: UniFile): UniFile? = dir.listFiles().orEmpty()

@@ -139,9 +139,9 @@ object EnhanceJobs {
         workDir(context, job).deleteRecursively()
     }
 
-    /** The next job to run: the oldest waiting one. */
-    fun next(): EnhanceJob? = _jobs.value
-        .filter { it.state == JobState.QUEUED || it.state == JobState.WAITING }
+    /** The next job to run: the oldest waiting one, of this phone's queue or of the cloud's. */
+    fun next(cloud: Boolean = false): EnhanceJob? = _jobs.value
+        .filter { (it.state == JobState.QUEUED || it.state == JobState.WAITING) && it.cloud == cloud }
         .minByOrNull { it.createdAt }
 
     fun newId(): String = UUID.randomUUID().toString()

@@ -374,7 +374,7 @@ class AnimeScreen(
                     yomira.anime4k.Anime4KDownloadDialog(
                         episodeCount = dialog.episodes.size,
                         onDismiss = onDismissRequest,
-                        onConfirm = { preset -> screenModel.startAnime4KDownload(dialog.episodes, preset) },
+                        onConfirm = { choice -> screenModel.startAnime4KDownload(dialog.episodes, choice) },
                     )
                 }
 

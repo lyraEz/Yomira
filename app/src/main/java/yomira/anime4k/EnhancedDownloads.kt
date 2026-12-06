@@ -126,6 +126,12 @@ object EnhancedDownloads {
 
     fun isEnhanced(name: String?): Boolean = name.orEmpty().lowercase().contains("$ENHANCED_SUFFIX.")
 
+    /** Whether the result of a done [job] is still in its episode folder. */
+    fun isDelivered(context: Context, job: EnhanceJob): Boolean {
+        val dir = job.targetDir?.let { UniFile.fromUri(context, Uri.parse(it)) }?.takeIf { it.exists() } ?: return false
+        return dir.findFile("${job.videoBaseName ?: "episode"}$ENHANCED_SUFFIX.mkv")?.exists() == true
+    }
+
     /** Puts the result next to the original, then removes the original if the settings say so. */
     fun deliver(context: Context, job: EnhanceJob, output: File) {
         val dir = job.targetDir?.let { UniFile.fromUri(context, Uri.parse(it)) }

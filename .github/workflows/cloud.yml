@@ -1,0 +1,198 @@
+name: Cloud enhancement
+
+# Checks the cloud enhancement server (cloud/) on every change, and deploys it when run by hand:
+# Actions -> Cloud enhancement -> Run workflow. Deploying sets up everything that can be set up from
+# here: the D1 database and its table, both R2 buckets (raw uploads expire after 3 days), the Modal
+# app (or the RunPod image), the Worker and its secrets, then asks the GPU to check itself.
+#
+# Repository secrets used (Settings -> Secrets and variables -> Actions); docs/CLOUD_ANIME4K.md says
+# where each one comes from:
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
+#   A4K_API_KEYS, A4K_CALLBACK_SECRET, A4K_TRIGGER_TOKEN
+#   MODAL_TOKEN_ID, MODAL_TOKEN_SECRET               (provider "modal")
+#   RUNPOD_API_KEY, RUNPOD_ENDPOINT_ID               (provider "runpod")
+on:
+  push:
+    paths:
+      - 'cloud/**'
+      - '.github/workflows/cloud.yml'
+  pull_request:
+    paths:
+      - 'cloud/**'
+      - '.github/workflows/cloud.yml'
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: 'GPU provider'
+        type: choice
+        options: [modal, runpod]
+        default: modal
+      gpu:
+        description: 'Modal GPU type'
+        type: choice
+        options: [L4, T4, A10]
+        default: L4
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Typecheck the Worker
+        working-directory: cloud/worker
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+
+      - name: Load the GPU entry points
+        working-directory: cloud/gpu
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q modal==1.7.0 runpod==1.7.9 requests==2.32.3
+          /tmp/venv/bin/python -c "import enhance, modal_app, runpod_handler; print(enhance.target_size(1280, 720, 2160))"
+
+  deploy:
+    name: Deploy
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check the secrets
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          A4K_API_KEYS: ${{ secrets.A4K_API_KEYS }}
+          A4K_CALLBACK_SECRET: ${{ secrets.A4K_CALLBACK_SECRET }}
+          A4K_TRIGGER_TOKEN: ${{ secrets.A4K_TRIGGER_TOKEN }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          RUNPOD_ENDPOINT_ID: ${{ secrets.RUNPOD_ENDPOINT_ID }}
+        run: |
+          missing=""
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY A4K_API_KEYS A4K_CALLBACK_SECRET; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ "${{ inputs.provider }}" = modal ]; then
+            for name in A4K_TRIGGER_TOKEN MODAL_TOKEN_ID; do [ -n "${!name}" ] || missing="$missing $name"; done
+          else
+            for name in RUNPOD_API_KEY; do [ -n "${!name}" ] || missing="$missing $name"; done
+          fi
+          if [ -n "$missing" ]; then echo "::error::Missing repository secrets:$missing"; exit 1; fi
+
+      - name: Deploy the Modal app
+        if: inputs.provider == 'modal'
+        id: modal
+        working-directory: cloud/gpu
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          A4K_TRIGGER_TOKEN: ${{ secrets.A4K_TRIGGER_TOKEN }}
+          A4K_GPU: ${{ inputs.gpu }}
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q modal==1.7.0
+          /tmp/venv/bin/modal secret create yomira-a4k "TRIGGER_TOKEN=$A4K_TRIGGER_TOKEN" --force
+          /tmp/venv/bin/modal deploy modal_app.py | tee /tmp/modal.log
+          url=$(grep -oE 'https://[a-z0-9-]+--yomira-a4k-trigger[a-z0-9-]*\.modal\.run' /tmp/modal.log | head -1)
+          if [ -z "$url" ]; then echo "::error::Could not find the trigger URL in the Modal output"; exit 1; fi
+          echo "trigger_url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Build the RunPod image
+        if: inputs.provider == 'runpod'
+        working-directory: cloud/gpu
+        run: |
+          image="ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/yomira-a4k-gpu:latest"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t "$image" .
+          docker push "$image"
+          echo "::notice::RunPod image: $image (use it in the RunPod Serverless endpoint)"
+
+      - name: Create the database and buckets
+        working-directory: cloud/worker
+        run: |
+          npm ci --no-audit --no-fund
+          id=$(npx wrangler d1 list --json | python3 -c "import json,sys; print(next((d['uuid'] for d in json.load(sys.stdin) if d['name']=='yomira-a4k'), ''))")
+          if [ -z "$id" ]; then
+            npx wrangler d1 create yomira-a4k
+            id=$(npx wrangler d1 list --json | python3 -c "import json,sys; print(next(d['uuid'] for d in json.load(sys.stdin) if d['name']=='yomira-a4k'))")
+          fi
+          sed -i "s/^database_id = .*/database_id = \"$id\"/" wrangler.toml
+          npx wrangler d1 execute yomira-a4k --remote --file schema.sql --yes
+          for bucket in yomira-raw yomira-a4k; do
+            npx wrangler r2 bucket info "$bucket" >/dev/null 2>&1 || npx wrangler r2 bucket create "$bucket"
+          done
+          # Uploads are only needed until the GPU has read them.
+          npx wrangler r2 bucket lifecycle add yomira-raw expire-uploads "" --expire-days 3 --force || true
+
+      - name: Deploy the Worker
+        id: worker
+        working-directory: cloud/worker
+        run: |
+          npx wrangler deploy --var "GPU_PROVIDER:${{ inputs.provider }}" | tee /tmp/worker.log
+          url=$(grep -oE 'https://yomira-a4k\.[a-z0-9-]+\.workers\.dev' /tmp/worker.log | head -1)
+          if [ -z "$url" ]; then echo "::error::Could not find the Worker URL in the deploy output"; exit 1; fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Set the Worker secrets
+        working-directory: cloud/worker
+        env:
+          API_KEYS: ${{ secrets.A4K_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CALLBACK_SECRET: ${{ secrets.A4K_CALLBACK_SECRET }}
+          TRIGGER_TOKEN: ${{ secrets.A4K_TRIGGER_TOKEN }}
+          GPU_TRIGGER_URL: ${{ steps.modal.outputs.trigger_url }}
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          RUNPOD_ENDPOINT_ID: ${{ secrets.RUNPOD_ENDPOINT_ID }}
+          PUBLIC_URL: ${{ steps.worker.outputs.url }}
+        run: |
+          python3 - <<'EOF' > /tmp/secrets.json
+          import json, os
+          names = ["API_KEYS", "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CALLBACK_SECRET",
+                   "TRIGGER_TOKEN", "GPU_TRIGGER_URL", "RUNPOD_API_KEY", "RUNPOD_ENDPOINT_ID", "PUBLIC_URL"]
+          print(json.dumps({n: os.environ[n] for n in names if os.environ.get(n)}))
+          EOF
+          npx wrangler secret bulk /tmp/secrets.json
+          rm /tmp/secrets.json
+
+      - name: Ask the GPU to check itself
+        env:
+          KEY: ${{ secrets.A4K_API_KEYS }}
+        run: |
+          key="${KEY%%,*}"
+          url="${{ steps.worker.outputs.url }}"
+          echo "Worker: $url"
+          sleep 10
+          curl -sS "$url/v1/health" -H "Authorization: Bearer $key"; echo
+          echo "GPU check (the first one also builds the image, a few minutes):"
+          curl -sSL -m 900 -X POST "$url/v1/probe" -H "Authorization: Bearer $key" | tee /tmp/probe.json; echo
+          if grep -q '"vulkanIsGpu": *true' /tmp/probe.json; then
+            echo "::notice::The GPU runs Vulkan: Anime4K A+A (HQ) can run there."
+          else
+            echo "::warning::The GPU did not show a Vulkan device. Read docs/CLOUD_ANIME4K.md, 'If the GPU has no Vulkan'."
+          fi

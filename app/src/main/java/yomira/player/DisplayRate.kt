@@ -2,13 +2,10 @@ package yomira.player
 
 import android.app.Activity
 import android.os.Build
-import android.os.SystemClock
 import android.view.Surface
 import android.view.SurfaceView
 import `is`.xyz.mpv.MPV
 import kotlinx.coroutines.delay
-import java.util.Locale
-import kotlin.math.abs
 
 /**
  * Keeps the screen and mpv in agreement about the refresh rate while a video plays, with the
@@ -18,11 +15,11 @@ import kotlin.math.abs
  *   otherwise to the lowest rate at or above the video's (48 fps on a 60/90 Hz panel: 60 Hz). With
  *   interpolation on, every refresh is a rendered frame, so the lower rate is less GPU work for the
  *   same smoothness.
- * - mpv is told the rate the panel really runs at, so display-resample and interpolation work from
- *   the true value instead of a guess or a number the panel cannot show.
+ * - mpv's own refresh rate setting is left alone: giving it the panel's rate turns on display sync,
+ *   and with interpolation and shaders every refresh becomes a rendered frame, more than some phones
+ *   can draw (the player stalled and closed on a 90 Hz Galaxy A15).
  *
- * The user's own settings (video-sync, interpolation, shaders) are never touched. A rate set by the
- * user during a video (a script or input.conf) is left alone until the next video.
+ * The user's own settings (video-sync, interpolation, shaders) are never touched.
  */
 object DisplayRate {
 
@@ -45,11 +42,6 @@ object DisplayRate {
     var availableHz: List<Float> = emptyList()
         private set
 
-    /** True when the user set mpv's refresh rate during this video (FORCE FPS, a script, input.conf). */
-    @Volatile
-    var userRate: Boolean = false
-        private set
-
     suspend fun run(
         activity: Activity,
         surfaceView: SurfaceView,
@@ -57,24 +49,12 @@ object DisplayRate {
         prefs: SmoothnessPreferences = SmoothnessPreferences(),
     ) {
         val optimizer = OptimizerPreferences()
-        var video: String? = null
         var requested: DisplayMode? = null
-        var requestedAt = 0L
-        // The rate last given to mpv for this video; null until the first one.
-        var told: Double? = null
         while (true) {
             delay(1_000)
             val m = mpv() ?: continue
             val fps = m.double("container-fps") ?: m.double("estimated-vf-fps") ?: 0.0
-            val key = runCatching { m.getPropertyString("path") }.getOrNull().orEmpty() + "|" +
-                "%.3f".format(Locale.ROOT, fps)
-            if (key != video) {
-                video = key
-                told = null
-                userRate = false
-            }
-
-            // 1. Screen. With the optimizer on, its plan (which the user can override) decides.
+            // With the optimizer on, its plan (which the user can override) decides.
             val modes = PlaybackOptimizer.displayModes(activity)
             availableHz = modes.map { it.hz }
             val target = when {
@@ -83,28 +63,11 @@ object DisplayRate {
                 else -> null
             }
             requestedHz = target?.hz ?: 0f
-            val panel = PlaybackOptimizer.refreshRate(activity)
-            val now = SystemClock.uptimeMillis()
-            // Asked again while the screen is not there yet: a recreated surface or another window
-            // can drop the request.
-            val notThere = target != null && abs(panel - target.hz) > 0.5f && now - requestedAt > 3_000
-            if (target != requested || notThere) {
+            // Asked once per change: asking again while the phone keeps another rate makes the
+            // screen and the video surface switch back and forth.
+            if (target != requested) {
                 request(activity, surfaceView, target, optimizer.allowModeSwitch().get())
                 requested = target
-                requestedAt = now
-            }
-
-            // 2. mpv: the rate the screen really runs at.
-            if (userRate) continue
-            val current = m.double("override-display-fps") ?: 0.0
-            val last = told
-            if (last != null && abs(current - last) > 0.01) {
-                userRate = true
-                continue
-            }
-            if (panel > 1f && (last == null || abs(panel - last) > 0.01)) {
-                runCatching { m.setPropertyString("override-display-fps", "%.3f".format(Locale.ROOT, panel)) }
-                told = runCatching { m.getPropertyDouble("override-display-fps") }.getOrNull() ?: panel.toDouble()
             }
         }
     }

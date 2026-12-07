@@ -93,11 +93,24 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
 
     fun init(mpvInst: MPV) {
         this.mpv = mpvInst
-        // Light AI (CuNNy compute shaders) needs gpu-next.
-        setVo(if (decoderPreferences.gpuNext().get() || decoderPreferences.lightAiActive()) "gpu-next" else "gpu")
+        // mpv.conf is read before these defaults are set, so a default would replace what the user
+        // wrote there. The renderer, decoder and the fast profile's scalers follow mpv.conf instead.
+        val userConf = yomira.player.MpvConfText.topLevel(advancedPreferences.mpvConf().get())
+        setVo(
+            when {
+                // Light AI (CuNNy compute shaders) needs gpu-next.
+                decoderPreferences.lightAiActive() -> "gpu-next"
+                userConf["vo"] != null -> userConf.getValue("vo")
+                decoderPreferences.gpuNext().get() -> "gpu-next"
+                else -> "gpu"
+            },
+        )
         mpv?.setPropertyBoolean("pause", true)
         setSafeOptionString("profile", "fast")
-        mpv?.setOptionString("hwdec", if (decoderPreferences.tryHWDecoding().get()) "auto" else "no")
+        yomira.player.MpvConfText.FAST_PROFILE_OPTIONS.forEach { name ->
+            userConf[name]?.let { mpv?.setOptionString(name, it) }
+        }
+        setSafeOptionString("hwdec", if (decoderPreferences.tryHWDecoding().get()) "auto" else "no")
 
         if (decoderPreferences.useYUV420P().get()) {
             mpv?.setOptionString("vf", "format=yuv420p")

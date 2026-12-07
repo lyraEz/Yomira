@@ -54,8 +54,7 @@ fun VideoGlassBackdrop(
     val plan by PlaybackOptimizer.plan.collectAsState()
     // "Auto" follows the optimizer's plan for this phone and video.
     val rate = if (userRate == -1) plan?.glassRate ?: -1 else userRate
-    val hot by ThermalGuard.hot.collectAsState()
-    if (!style.liveBlur || rate == VIDEO_GLASS_OFF || hot) {
+    if (!style.liveBlur || rate == VIDEO_GLASS_OFF) {
         CompositionLocalProvider(LocalGlassBackdrop provides null, content = content)
         return
     }

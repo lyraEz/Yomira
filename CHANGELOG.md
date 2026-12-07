@@ -13,6 +13,28 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.11] - 2026-12-07
+
+No more frame drops on 60 fps episodes, and cloud fixes.
+
+### Changed
+- The player turns its sharpen filter off while a video above 30 fps or an enhanced (Anime4K)
+  episode plays, and turns it back on for the next video. On mid-range phones (Galaxy A15) sharpen
+  took about 5 ms of every frame, more than a 60 fps video leaves, and caused the "output" frame
+  drops; enhanced episodes are already as sharp as the shaders make them. The saved setting does
+  not change, and moving the slider during an episode still works.
+
+### Fixed
+- Cloud enhancement: episodes downloaded as MP4 with subtitles (Sword Art Online, for example) no
+  longer fail at the very end with "could not join the pieces". Their subtitles become SRT, with the
+  same text and timing. Tap "Try again" on the ones that failed.
+
+### Improved
+- Cloud enhancement: up to 10 GPUs work on an episode instead of 8, each one stops right after its
+  part instead of staying on for a minute, and smoother motion no longer repeats work for every
+  frame it makes. Episodes come back sooner and use less of the monthly credit, with the same
+  picture.
+
 ## Yomira [1.14.0-beta.10] - 2026-12-07
 
 A fix for episodes that stalled and closed the player in beta.9.

@@ -13,6 +13,17 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.10] - 2026-12-07
+
+A fix for episodes that stalled and closed the player in beta.9.
+
+### Fixed
+- Episodes, streamed or downloaded, no longer stall and close the player when they start. Beta.9
+  gave mpv the screen's refresh rate again, which turns on display sync, and on some phones (Galaxy
+  A15) the player stalled before its safety check could turn it off. mpv is no longer given the
+  screen rate, as in beta.8. The "output" frame drops from beta.8 are back and are being looked
+  into.
+
 ## Yomira [1.14.0-beta.9] - 2026-12-07
 
 Display sync is back, smoother motion now runs at 60 fps, and enhanced episodes no longer flash white.

@@ -6,8 +6,6 @@ import android.view.Surface
 import android.view.SurfaceView
 import `is`.xyz.mpv.MPV
 import kotlinx.coroutines.delay
-import java.util.Locale
-import kotlin.math.abs
 
 /**
  * Keeps the screen and mpv in agreement about the refresh rate while a video plays, with the
@@ -17,11 +15,9 @@ import kotlin.math.abs
  *   otherwise to the lowest rate at or above the video's (48 fps on a 60/90 Hz panel: 60 Hz). With
  *   interpolation on, every refresh is a rendered frame, so the lower rate is less GPU work for the
  *   same smoothness.
- * - mpv is told the rate the screen really runs at, as mpv-android does: mpv cannot measure it on
- *   Android, and without it there is no display sync, so mpv shows frames by their timestamps and
- *   drops the ones that land on a refresh boundary ("output" drops).
- * - If the phone cannot keep up with display sync (playback stops moving, or frames keep coming
- *   late), mpv is left without the rate again for the rest of that video ([SyncWatch]).
+ * - mpv's own refresh rate setting is left alone: giving it the panel's rate turns on display sync,
+ *   and with interpolation and shaders every refresh becomes a rendered frame, more than some phones
+ *   can draw (the player stalled and closed on a 90 Hz Galaxy A15).
  *
  * The user's own settings (video-sync, interpolation, shaders) are never touched.
  */
@@ -46,19 +42,6 @@ object DisplayRate {
     var availableHz: List<Float> = emptyList()
         private set
 
-    /** The rate this player gave mpv (0: none), to tell it apart from FORCE FPS in the stats. */
-    @Volatile
-    var toldHz: Double = 0.0
-        private set
-
-    /** True when display sync was given up for the current video because the phone could not keep up. */
-    @Volatile
-    var backedOff: Boolean = false
-        private set
-
-    /** The rate mpv is told: the screen's real rate, or 0 when it is not known. */
-    fun mpvRate(panelHz: Float): Float = if (panelHz > 1f) panelHz else 0f
-
     suspend fun run(
         activity: Activity,
         surfaceView: SurfaceView,
@@ -67,10 +50,6 @@ object DisplayRate {
     ) {
         val optimizer = OptimizerPreferences()
         var requested: DisplayMode? = null
-        // The rate this loop gave mpv; a different value there was set by the user (FORCE FPS).
-        var told = 0.0
-        var video: String? = null
-        var watch = SyncWatch()
         while (true) {
             delay(1_000)
             val m = mpv() ?: continue
@@ -90,32 +69,8 @@ object DisplayRate {
                 request(activity, surfaceView, target, optimizer.allowModeSwitch().get())
                 requested = target
             }
-
-            val path = runCatching { m.getPropertyString("path") }.getOrNull().orEmpty()
-            if (path != video) {
-                video = path
-                backedOff = false
-                watch = SyncWatch()
-            }
-            val current = runCatching { m.getPropertyDouble("override-display-fps") }.getOrNull() ?: 0.0
-            if (abs(current - told) > 0.01) continue // the user's own rate stays
-            if (told > 0.0 && !backedOff) {
-                val playing = !m.flag("pause") && !m.flag("paused-for-cache") && !m.flag("seeking")
-                val position = runCatching { m.getPropertyDouble("time-pos") }.getOrNull() ?: 0.0
-                val late = runCatching { m.getPropertyInt("vo-delayed-frame-count") }.getOrNull() ?: 0
-                if (watch.tooSlow(playing, position, late)) backedOff = true
-            }
-            val wanted = if (backedOff) 0.0 else mpvRate(PlaybackOptimizer.refreshRate(activity)).toDouble()
-            if (abs(wanted - told) > 0.01) {
-                runCatching { m.setPropertyString("override-display-fps", "%.3f".format(Locale.ROOT, wanted)) }
-                told = runCatching { m.getPropertyDouble("override-display-fps") }.getOrNull() ?: wanted
-                toldHz = told
-                watch = SyncWatch()
-            }
         }
     }
-
-    private fun MPV.flag(name: String): Boolean = runCatching { getPropertyBoolean(name) }.getOrNull() ?: false
 
     private fun MPV.double(name: String): Double? = runCatching { getPropertyDouble(name) }.getOrNull()?.takeIf { it > 0.0 }
 
@@ -142,41 +97,5 @@ object DisplayRate {
                 surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
         }
-    }
-}
-
-/**
- * Checked once a second while mpv has the screen rate. Display sync draws on every refresh; a phone
- * that cannot keep up shows it as playback that stops moving or frames that keep coming late.
- */
-class SyncWatch {
-    private val moved = ArrayDeque<Double>()
-    private val lateCounts = ArrayDeque<Int>()
-    private var lastPosition = Double.NaN
-
-    /** True once the last [STALL_SECONDS] playing seconds barely moved or [LATE_LIMIT] frames came late in [LATE_SECONDS]. */
-    fun tooSlow(playing: Boolean, position: Double, late: Int): Boolean {
-        if (!playing) {
-            // Pauses, seeks and buffering say nothing about drawing speed.
-            moved.clear()
-            lateCounts.clear()
-            lastPosition = Double.NaN
-            return false
-        }
-        if (!lastPosition.isNaN()) moved.addLast(position - lastPosition)
-        lastPosition = position
-        lateCounts.addLast(late)
-        while (moved.size > STALL_SECONDS) moved.removeFirst()
-        while (lateCounts.size > LATE_SECONDS + 1) lateCounts.removeFirst()
-        val stalled = moved.size == STALL_SECONDS && moved.all { it < MIN_PROGRESS }
-        val keepsLate = lateCounts.size == LATE_SECONDS + 1 && lateCounts.last() - lateCounts.first() >= LATE_LIMIT
-        return stalled || keepsLate
-    }
-
-    private companion object {
-        const val STALL_SECONDS = 3
-        const val MIN_PROGRESS = 0.3
-        const val LATE_SECONDS = 5
-        const val LATE_LIMIT = 15
     }
 }

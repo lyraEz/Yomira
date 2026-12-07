@@ -1,14 +1,11 @@
 package yomira
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import yomira.player.DisplayMode
 import yomira.player.DisplayRate
 import yomira.player.MpvConfText
-import yomira.player.SyncWatch
 
 class DisplayRateTest {
 
@@ -37,48 +34,6 @@ class DisplayRateTest {
         assertEquals(90f, DisplayRate.choose(modes(60f, 90f), 144.0)?.hz)
         assertNull(DisplayRate.choose(emptyList(), 48.0))
         assertNull(DisplayRate.choose(modes(60f, 90f), 0.0))
-    }
-
-    @Test
-    fun `mpv is told the screen's real rate`() {
-        assertEquals(60f, DisplayRate.mpvRate(60f))
-        assertEquals(90f, DisplayRate.mpvRate(90f))
-        assertEquals(0f, DisplayRate.mpvRate(0f))
-    }
-
-    @Test
-    fun `normal playback keeps display sync`() {
-        val watch = SyncWatch()
-        var late = 0
-        for (second in 0..30) {
-            if (second % 4 == 0) late++ // an occasional late frame
-            assertFalse(watch.tooSlow(true, second.toDouble(), late))
-        }
-    }
-
-    @Test
-    fun `playback that stops moving gives up display sync`() {
-        val watch = SyncWatch()
-        assertFalse(watch.tooSlow(true, 10.0, 0))
-        assertFalse(watch.tooSlow(true, 10.1, 0))
-        assertFalse(watch.tooSlow(true, 10.2, 0))
-        assertTrue(watch.tooSlow(true, 10.25, 0))
-    }
-
-    @Test
-    fun `frames that keep coming late give up display sync`() {
-        val watch = SyncWatch()
-        val results = (0..5).map { watch.tooSlow(true, it.toDouble(), it * 4) }
-        assertEquals(listOf(false, false, false, false, false, true), results)
-    }
-
-    @Test
-    fun `pauses, seeks and buffering are not counted`() {
-        val watch = SyncWatch()
-        assertFalse(watch.tooSlow(true, 10.0, 0))
-        repeat(10) { assertFalse(watch.tooSlow(false, 10.0, 0)) }
-        assertFalse(watch.tooSlow(true, 10.0, 0))
-        assertFalse(watch.tooSlow(true, 11.0, 0))
     }
 
     @Test

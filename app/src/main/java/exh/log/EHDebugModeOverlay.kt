@@ -47,8 +47,9 @@ fun InterpolationStatsOverlay() {
             val override = mpv?.getPropertyDouble("override-display-fps") ?: 0.0
             val byYomira = override > 0.0 && kotlin.math.abs(override - yomira.player.DisplayRate.toldHz) < 0.01
             PlayerStats.rateBy.value = when {
-                byYomira -> "Yomira (screen = video)"
+                byYomira -> "Yomira (screen rate)"
                 override > 0.0 -> "you (FORCE FPS)"
+                yomira.player.DisplayRate.backedOff -> "mpv measures (phone too slow for sync)"
                 optimizerPrefs.enabled().get() -> "mpv measures (optimizer on)"
                 else -> "mpv measures (optimizer off)"
             }

@@ -689,8 +689,8 @@
     <string name="a4k_cloud_stage_downloading">Downloading the result %1$d%%</string>
     <string name="a4k_download_cloud">Anime4K A+A (HQ) on the server</string>
     <string name="a4k_download_cloud_summary">Recommended. Processed on a GPU and downloaded ready to play: minutes per episode, instant if it was already processed. The phone does nothing heavy.</string>
-    <string name="a4k_download_smooth">Smoother motion (48 fps)</string>
-    <string name="a4k_download_smooth_summary">Adds in-between frames on the server (RIFE). About twice the server time and a file about twice as large, up to 1080p. Fast effects and on-screen text can show smears.</string>
+    <string name="a4k_download_smooth">Smoother motion (60 fps)</string>
+    <string name="a4k_download_smooth_summary">Adds in-between frames on the server (RIFE). About two and a half times the server time and a file about that much larger, up to 1080p. One frame per refresh of a 60 Hz screen. Fast effects and on-screen text can show smears.</string>
     <string name="a4k_download_cloud_off">Set up your cloud server in Settings → Anime4K and light AI to use it.</string>
     <string name="a4k_download_many_cloud">%1$d episodes: each one is sent after it downloads; the server processes two at a time</string>
     <string name="a4k_download_more">Other options</string>

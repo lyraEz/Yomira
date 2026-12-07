@@ -151,8 +151,8 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
         if (decoderPreferences.enableAnime4K().get()) {
             applyAnime4K(mpv, decoderPreferences, Injekt.get(), isInit = true)
         }
-        // smooth motion (display-resample + interpolation) when enabled
-        yomira.player.Smoothness.applyMpvOptions(context, mpv)
+        // smooth motion (display-resample + interpolation) when enabled, unless mpv.conf sets it
+        yomira.player.Smoothness.applyMpvOptions(context, mpv, userConf)
         setupSubtitlesOptions()
         setupAudioOptions()
         observeProperties()

@@ -72,10 +72,12 @@ ffmpeg -init_hw_device vulkan=vk -filter_hw_device vk -i source.mkv \
 
 ### Several GPUs per episode
 
-On Modal an episode is split into pieces of about 2.5 minutes (`A4K_CHUNK_SECONDS`, at most
-`A4K_MAX_GPUS` = 8 pieces), each run by the command above on its own L4 at the same time, so a
-24-minute episode takes about as long as its longest piece. Nothing about the picture changes:
-same shaders, same encoder settings.
+On Modal an episode is split into pieces of about 2 minutes (`A4K_CHUNK_SECONDS`, at most
+`A4K_MAX_GPUS` = 10 pieces, the most GPUs the Starter plan runs at once), each run by the command
+above on its own L4 at the same time, so a 24-minute episode takes about as long as its longest
+piece. Nothing about the picture changes: same shaders, same encoder settings. Each piece is one
+call, so its container stops 2 seconds after it (`scaledown_window`) instead of waiting, billed,
+for another one for a minute.
 
 - **Exact frames:** each piece starts on a source keyframe and holds an exact run of frames
   (`-ss` half a frame before the first one, `-frames:v`), keeping the source's own timestamps
@@ -105,6 +107,10 @@ ffmpeg (Anime4K A+A HQ, RGB frames) → RIFE v4.25 (fp16, one new frame between 
   frame, so the frame across a seam is interpolated like any other.
 - **Scene cuts:** when two frames differ too much (`A4K_RIFE_CUT`, 0.18), the in-between frame
   repeats the first one instead of morphing one shot into the next.
+- **No repeated work:** each source frame's features and the scene-cut test of each pair are
+  worked out once, and the frames made between one pair (two of them at 60 fps) go through the
+  network in one batch; cuDNN picks its fastest convolutions once per size. The frames are the same
+  (at most 1 level in 255 on a few pixels, from rounding).
 - **Output:** capped at 1080p, since the extra frames double the encoding work and the file size.
 - **Measured on L4:** about 17 source frames per second per GPU, roughly 100 GPU-seconds per minute
   of video, so ≈ $0.70 per 24-minute episode instead of ≈ $0.40, and about 4.6 GB per episode at

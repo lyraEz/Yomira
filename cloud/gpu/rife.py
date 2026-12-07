@@ -111,9 +111,12 @@ class IFNet(nn.Module):
         self.block4 = IFBlock(8 + 4 + 8 + 8, c=32)
         self.encode = Head()
 
-    def forward(self, img0, img1, t=0.5, scale_list=(16, 8, 4, 2, 1)):
+    def forward(self, img0, img1, t=0.5, scale_list=(16, 8, 4, 2, 1), f0=None, f1=None):
+        # t is a number, or one per frame of the batch; f0 and f1 are encode(img0) and encode(img1)
+        # when the caller already has them.
         timestep = img0[:, :1] * 0 + t
-        f0, f1 = self.encode(img0), self.encode(img1)
+        f0 = self.encode(img0) if f0 is None else f0
+        f1 = self.encode(img1) if f1 is None else f1
         warped0, warped1 = img0, img1
         flow = mask = feat = None
         for i, block in enumerate((self.block0, self.block1, self.block2, self.block3, self.block4)):
@@ -132,37 +135,78 @@ class Interpolator:
     def __init__(self, width, height):
         if not torch.cuda.is_available():
             raise RuntimeError("frame interpolation needs CUDA")
+        # Every call has the same sizes: let cuDNN time its convolution methods once and keep the fastest.
+        torch.backends.cudnn.benchmark = True
         self.device = torch.device("cuda")
+        self.dtype = torch.float16
         self.width, self.height = width, height
         self.net = IFNet()
         state = torch.load(WEIGHTS, map_location="cpu", weights_only=True)
         self.net.load_state_dict({k.replace("module.", ""): v for k, v in state.items()}, strict=False)
-        self.net = self.net.to(self.device).eval().half()
+        self.net = self.net.to(self.device).eval().to(self.dtype)
         # The network works on sizes divisible by 128 at scale 1: pad, then crop back.
         self.pad_h = (height + 127) // 128 * 128
         self.pad_w = (width + 127) // 128 * 128
 
     def to_tensor(self, frame):
         t = torch.frombuffer(frame, dtype=torch.uint8).to(self.device, non_blocking=True)
-        t = t.view(self.height, self.width, 3).permute(2, 0, 1).unsqueeze(0).half().div_(255)
+        t = t.view(self.height, self.width, 3).permute(2, 0, 1).unsqueeze(0).to(self.dtype).div_(255)
         return F.pad(t, (0, self.pad_w - self.width, 0, self.pad_h - self.height))
 
+    def to_bytes(self, frames):
+        """RGB24 bytes of every frame of a batch."""
+        out = frames[:, :, : self.height, : self.width].clamp(0, 1).mul(255).round().byte().permute(0, 2, 3, 1)
+        out = out.contiguous().cpu().numpy()
+        return [frame.tobytes() for frame in out]
+
     @torch.inference_mode()
-    def between(self, a, b, t):
-        """The frame at position t (0-1) from tensor a towards tensor b, as RGB24 bytes."""
+    def is_cut(self, a, b):
         small_a = F.interpolate(a[:, :, : self.height, : self.width].mean(1, keepdim=True), size=(64, 64), mode="area")
         small_b = F.interpolate(b[:, :, : self.height, : self.width].mean(1, keepdim=True), size=(64, 64), mode="area")
-        if (small_a - small_b).abs().mean().item() > CUT_THRESHOLD:
+        return (small_a - small_b).abs().mean().item() > CUT_THRESHOLD
+
+    @torch.inference_mode()
+    def features(self, a):
+        return self.net.encode(a)
+
+    @torch.inference_mode()
+    def between_all(self, a, b, positions):
+        """The frames at the positions (each between 0 and 1) from frame a towards frame b, as RGB24
+        bytes. a and b are _Frame: the network sees each frame's features once, not once per frame
+        it makes, and all the frames of one pair are made in one batch."""
+        if a.cut_after is None:
+            a.cut_after = self.is_cut(a.tensor, b.tensor)
+        if a.cut_after:
             # A scene cut: the nearer of the two shots, never a blend of both.
-            out = a if t < 0.5 else b
-        else:
-            out = self.net(a, b, float(t))
-        # Not in place: at a cut `out` is the source frame itself, which later frames still use.
-        out = out[0, :, : self.height, : self.width].clamp(0, 1).mul(255).round().byte().permute(1, 2, 0)
-        return out.contiguous().cpu().numpy().tobytes()
+            return [self.to_bytes(a.tensor if t < 0.5 else b.tensor)[0] for t in positions]
+        if a.feat is None:
+            a.feat = self.features(a.tensor)
+        if b.feat is None:
+            b.feat = self.features(b.tensor)
+        n = len(positions)
+        t = torch.tensor([float(p) for p in positions], dtype=self.dtype, device=self.device).view(n, 1, 1, 1)
+        wide = (n, -1, -1, -1)
+        out = self.net(a.tensor.expand(wide), b.tensor.expand(wide), t,
+                       f0=a.feat.expand(wide), f1=b.feat.expand(wide))
+        return self.to_bytes(out)
+
+    def between(self, a, b, t):
+        """The frame at position t (0-1) from tensor a towards tensor b, as RGB24 bytes."""
+        return self.between_all(_Frame(None, a), _Frame(None, b), [t])[0]
 
     def middle(self, a, b):
         return self.between(a, b, 0.5)
+
+
+class _Frame:
+    """One source frame: its bytes, its tensor on the GPU, and what is worked out from it once."""
+
+    __slots__ = ("data", "tensor", "feat", "cut_after")
+
+    def __init__(self, data, tensor):
+        self.data, self.tensor = data, tensor
+        self.feat = None
+        self.cut_after = None  # whether the next frame starts another shot, once asked
 
 
 def output_frames(start, count, ratio):
@@ -209,29 +253,35 @@ def interpolate_stream(reader, writer, width, height, count=None, ratio=2, start
     written = 0
     # A window on the source: frame `index` and the one after it (None past the end).
     index = 0
-    first_bytes = frames.get()
-    window = None
-    if first_bytes is not None:
-        second_bytes = frames.get()
-        window = [first_bytes, rife.to_tensor(first_bytes), second_bytes,
-                  rife.to_tensor(second_bytes) if second_bytes is not None else None]
+
+    def frame(data):
+        return _Frame(data, rife.to_tensor(data)) if data is not None else None
+
+    first = frame(frames.get())
+    window = [first, frame(frames.get())] if first is not None else None
+    made = {}  # output frame -> bytes, for the frames of the current pair made in one batch
     k = math.ceil(start * ratio)
     while window is not None:
         position = Fraction(k) / ratio - start
         i = math.floor(position)
         if count is not None and i >= count:
             break
-        while index < i and window[2] is not None:
-            following = frames.get()
-            window = [window[2], window[3], following, rife.to_tensor(following) if following is not None else None]
+        while index < i and window[1] is not None:
+            window = [window[1], frame(frames.get())]
             index += 1
         if index < i:
             break  # past the last frame of the stream
         t = position - i
-        if t == 0 or window[2] is None:
-            out.put(window[0])
+        if t == 0 or window[1] is None:
+            out.put(window[0].data)
         else:
-            out.put(rife.between(window[1], window[3], t))
+            if k not in made:
+                # Every output frame that falls between these two source frames, in one batch.
+                ks = [k]
+                while math.floor(Fraction(ks[-1] + 1) / ratio - start) == i:
+                    ks.append(ks[-1] + 1)
+                made = dict(zip(ks, rife.between_all(window[0], window[1], [Fraction(n) / ratio - start - i for n in ks])))
+            out.put(made.pop(k))
         written += 1
         k += 1
     out.put(None)

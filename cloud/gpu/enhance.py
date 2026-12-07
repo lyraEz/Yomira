@@ -734,7 +734,7 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
         out_w, out_h = target_size(info["width"], info["height"], int(job.get("maxHeight", 2160)))
         if max_chunks is None:
             max_chunks = int(os.environ.get("A4K_MAX_CHUNKS", "8"))
-        chunks = plan_chunks(src, info, max_chunks, float(os.environ.get("A4K_CHUNK_SECONDS", "150")))
+        chunks = plan_chunks(src, info, max_chunks, float(os.environ.get("A4K_CHUNK_SECONDS", "120")))
         frames = sum(c["frames"] for c in chunks) if chunks[0]["frames"] else None
         log(f"{len(chunks)} pieces: {[c['frames'] for c in chunks]}")
         interpolate = bool(job.get("interpolate"))

@@ -20,7 +20,10 @@ import time
 import modal
 
 GPU = os.environ.get("A4K_GPU", "L4")
-MAX_GPUS = int(os.environ.get("A4K_MAX_GPUS", "8"))
+# The Starter plan runs at most 10 GPUs at once.
+MAX_GPUS = int(os.environ.get("A4K_MAX_GPUS", "10"))
+# Seconds a container stays up with nothing to do, billed: every piece is one call, so none comes next.
+IDLE_S = 2
 SHARED = "/shared"
 # Frame rate of smoother motion for jobs that do not say (the Worker's SMOOTH_FPS sends it): one
 # frame per refresh of a 60 Hz screen. Empty for twice the source rate.
@@ -59,7 +62,7 @@ volume = modal.Volume.from_name("yomira-a4k-work", create_if_missing=True, versi
 frames_done = modal.Dict.from_name("yomira-a4k-progress", create_if_missing=True)
 
 
-PIECE_OPTIONS = dict(gpu=GPU, cpu=4.0, memory=8192, timeout=3600, max_containers=MAX_GPUS,
+PIECE_OPTIONS = dict(gpu=GPU, cpu=4.0, memory=8192, timeout=3600, max_containers=MAX_GPUS, scaledown_window=IDLE_S,
                      volumes={SHARED: volume}, retries=modal.Retries(max_retries=2, initial_delay=5.0))
 
 
@@ -109,7 +112,7 @@ def _copy(src, dst):
 
 
 @app.function(image=gpu_image, cpu=2.0, memory=4096, timeout=4 * 3600, nonpreemptible=True,
-              volumes={SHARED: volume})
+              scaledown_window=IDLE_S, volumes={SHARED: volume})
 def process(job: dict) -> dict:
     import enhance
 
@@ -158,7 +161,7 @@ def clean_old_folders():
             shutil.rmtree(path, ignore_errors=True)
 
 
-@app.function(image=gpu_image, gpu=GPU, timeout=600)
+@app.function(image=gpu_image, gpu=GPU, timeout=600, scaledown_window=IDLE_S)
 def probe() -> dict:
     import enhance
 

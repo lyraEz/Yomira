@@ -13,6 +13,10 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.4] - 2026-12-07
+
+Faster downloads of cloud-enhanced episodes.
+
 ### Improved
 - Cloud results download over four connections at once, in pieces, which is faster when one
   connection cannot use the whole bandwidth. A stopped download still continues where it was.

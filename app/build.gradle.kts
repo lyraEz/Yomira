@@ -71,8 +71,8 @@ android {
 
         // versionCode must grow with every published APK and is shared by all ABI splits.
         // Scheme: major * 10000 + minor * 100 + patch (1.0.0 -> 10000). See docs/RELEASES.md.
-        versionCode = 11396
-        versionName = "1.14.0-beta.6"
+        versionCode = 11397
+        versionName = "1.14.0-beta.7"
 
         manifestPlaceholders["author"] = "@lyraEz"
 

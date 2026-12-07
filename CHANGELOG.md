@@ -13,6 +13,25 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.7] - 2026-12-07
+
+Refresh rate matching that also works with the playback optimizer on, and no more thermal mode.
+
+### Fixed
+- With the playback optimizer on, the screen stayed at its own rate and mpv was not told the rate
+  the screen runs at. The screen rate and mpv's refresh rate are now set with the optimizer on or
+  off, and the screen is asked again while it has not switched.
+- `video-sync`, `interpolation` and `tscale` in mpv.conf were replaced by the smooth motion
+  toggle at startup; mpv.conf now wins.
+
+### Improved
+- The smooth motion debug page shows the rate asked of the screen, the rates the screen offers and
+  who set mpv's refresh rate (Yomira or FORCE FPS).
+
+### Removed
+- The thermal guard. The player no longer switches to lighter settings when it judges the phone
+  hot; the reading was often wrong.
+
 ## Yomira [1.14.0-beta.6] - 2026-12-07
 
 Smoother playback of high frame rate episodes, and mpv.conf settings that really apply.

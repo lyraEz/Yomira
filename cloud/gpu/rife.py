@@ -157,7 +157,8 @@ class Interpolator:
             out = a if t < 0.5 else b
         else:
             out = self.net(a, b, float(t))
-        out = out[0, :, : self.height, : self.width].clamp_(0, 1).mul_(255).round_().byte().permute(1, 2, 0)
+        # Not in place: at a cut `out` is the source frame itself, which later frames still use.
+        out = out[0, :, : self.height, : self.width].clamp(0, 1).mul(255).round().byte().permute(1, 2, 0)
         return out.contiguous().cpu().numpy().tobytes()
 
     def middle(self, a, b):

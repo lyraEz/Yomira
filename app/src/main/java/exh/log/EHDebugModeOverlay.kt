@@ -78,7 +78,6 @@ fun InterpolationStatsOverlay() {
     val decoderDrops by PlayerStats.decoderDrops.collectAsState(0L)
     val displaySyncActive by PlayerStats.displaySyncActive.collectAsState(false)
     val currentVo by PlayerStats.currentVo.collectAsState("")
-    val thermalLight by yomira.player.ThermalGuard.hot.collectAsState()
     
     val hwdec by PlayerStats.hwdec.collectAsState("")
     val videoW by PlayerStats.videoW.collectAsState(0L)
@@ -156,7 +155,6 @@ fun InterpolationStatsOverlay() {
             baseStyle.copy(color = if (drops > 0) Color.Red else Color.Unspecified),
         )
         StatLine("Late", "$delayedFrames frames", baseStyle)
-        StatLine("Thermal", yomira.player.ThermalGuard.label() + if (thermalLight) " (light mode on)" else "", baseStyle)
 
         Spacer(Modifier.height(12.dp))
 

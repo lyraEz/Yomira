@@ -453,7 +453,7 @@ class PlayerActivity : BaseActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
                 launch { yomira.player.DisplayRate.run(this@PlayerActivity, player, { viewModel.mpv }) }
-                launch { yomira.player.PlaybackOptimizer.run(this@PlayerActivity, player, { viewModel.mpv }) }
+                launch { yomira.player.PlaybackOptimizer.run(this@PlayerActivity, { viewModel.mpv }) }
                 // Watch time of the day (only while the video plays).
                 launch { yomira.player.WatchLog.track({ viewModel.paused.value == false }) }
                 // Remember the speed per anime when that option is on.

@@ -23,6 +23,9 @@ MAX_ATTEMPTS = "2"
 # New jobs stop starting once the GPU time of the month reaches this many hours. 20 h of L4 is about
 # $25 on Modal with the CPU and memory that go with it, under the $30 of monthly credit on Starter.
 MONTHLY_GPU_HOURS = "20"
+# Smoother motion: "60" interpolates to 60 fps (one frame per refresh of a 60 Hz screen); remove it
+# for twice the source rate (48 fps).
+SMOOTH_FPS = "60"
 
 # Secrets (wrangler secret put NAME, or the deploy workflow):
 #   API_KEYS              keys the app sends, comma-separated (at least 16 characters each)

@@ -34,6 +34,8 @@ export interface Env {
   MAX_ACTIVE?: string;
   MAX_ATTEMPTS?: string;
   MONTHLY_GPU_HOURS?: string;
+  /** "60": smoother motion jobs are interpolated to 60 fps instead of twice the source rate. */
+  SMOOTH_FPS?: string;
 }
 
 /** Raise when the GPU command changes (shaders, encoder settings): older results are not reused. */
@@ -41,6 +43,10 @@ const ENGINE_VERSION = 1;
 const PRESETS = new Set(["AA_HQ"]);
 /** Stored preset of a job that also gets RIFE frame interpolation (twice the frame rate). */
 const SMOOTH_SUFFIX = "+RIFE2X";
+/** The same, interpolated to 60 fps (23.976 fps sources: 59.94) to match a 60 Hz screen. */
+const SMOOTH60_SUFFIX = "+RIFE60";
+const isSmooth = (preset: string) => preset.endsWith(SMOOTH_SUFFIX) || preset.endsWith(SMOOTH60_SUFFIX);
+const basePreset = (preset: string) => preset.replace(SMOOTH60_SUFFIX, "").replace(SMOOTH_SUFFIX, "");
 const EXTENSIONS = new Set(["mkv", "mp4", "webm", "ts", "m4v", "avi"]);
 const MAX_SOURCE_BYTES = 8 * 1024 ** 3;
 const STALE_MS = 20 * 60 * 1000;
@@ -141,7 +147,8 @@ async function createJob(request: Request, env: Env, ctx: ExecutionContext): Pro
   const preset = String(body.preset ?? "AA_HQ");
   if (!PRESETS.has(preset)) throw new HttpError(400, `unknown preset ${preset}`);
   // Smoother motion is a different result: it gets its own job, cache entry and R2 object.
-  const storedPreset = body.interpolate === true ? preset + SMOOTH_SUFFIX : preset;
+  const smoothSuffix = env.SMOOTH_FPS === "60" ? SMOOTH60_SUFFIX : SMOOTH_SUFFIX;
+  const storedPreset = body.interpolate === true ? preset + smoothSuffix : preset;
   const maxHeight = Number(body.maxHeight ?? 2160);
   if (!Number.isInteger(maxHeight) || maxHeight < 480 || maxHeight > 2160) throw new HttpError(400, "maxHeight must be 480-2160");
   const title = typeof body.title === "string" ? body.title.slice(0, 200) : null;
@@ -233,7 +240,8 @@ async function view(env: Env, job: Job): Promise<Record<string, unknown>> {
     error: job.error,
     attempts: job.attempts,
     title: job.title,
-    interpolate: job.preset.endsWith(SMOOTH_SUFFIX),
+    interpolate: isSmooth(job.preset),
+    interpolateFps: job.preset.endsWith(SMOOTH60_SUFFIX) ? 60 : null,
     width: job.out_width,
     height: job.out_height,
     size: job.out_size,
@@ -308,8 +316,9 @@ async function dispatch(env: Env, job: Job, origin: string): Promise<void> {
   const payload = {
     id: job.id,
     attempt: job.attempts,
-    preset: job.preset.replace(SMOOTH_SUFFIX, ""),
-    interpolate: job.preset.endsWith(SMOOTH_SUFFIX),
+    preset: basePreset(job.preset),
+    interpolate: isSmooth(job.preset),
+    interpolateFps: job.preset.endsWith(SMOOTH60_SUFFIX) ? 60 : undefined,
     maxHeight: job.max_height,
     source,
     output: {

@@ -8,8 +8,6 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.view.Display
-import android.view.Surface
-import android.view.SurfaceView
 import `is`.xyz.mpv.MPV
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,9 +80,9 @@ data class PlaybackPlan(
  * refresh rates the panel supports, the phone's tier (SoC, RAM, 64-bit), battery saver and battery
  * level, and picks:
  *
- * - the screen refresh: the video's own frame rate, or the closest exact multiple the panel supports
- *   (24 fps → 24/48/72/120 Hz, 30 → 30/60/90, 60 → 60/120). With none available the panel stays at
- *   its lowest rate; the video is never stretched or blended to fit the screen;
+ * - the screen refresh (applied by DisplayRate): the video's own frame rate, or the closest exact
+ *   multiple the panel supports (24 fps → 24/48/72/120 Hz, 30 → 30/60/90, 60 → 60/120), else the
+ *   lowest rate at or above it;
  * - frames presented at the source rate (audio clock), no display resampling, no interpolation;
  * - scaler quality from the pixel load (width × height × fps) against the tier;
  * - the cost of the live glass and decoder fallbacks.
@@ -149,17 +147,9 @@ object PlaybackOptimizer {
         val saver = prefs.batteryAware().get() && lowBattery(context)
         val fps = video.fps
 
-        // Refresh rate: exact multiple of the source.
-        val exact = modes.filter { isExact(it.hz, fps) }
-        // Everything follows the video's own frame rate: the screen only changes to that rate or
-        // the closest exact multiple of it. When the panel has none (e.g. 60/90 Hz for 23.976 fps),
-        // it stays at its lowest rate and the video is never stretched to the screen.
-        val recommendedRefresh = when {
-            modes.isEmpty() || fps <= 0.0 -> null
-            exact.isNotEmpty() -> exact.minBy { it.hz }
-            // No exact multiple: the screen is left to the system.
-            else -> null
-        }
+        // Refresh rate: the video's own rate or an exact multiple of it, else the lowest rate at or
+        // above it (DisplayRate, which also applies it and tells mpv the rate the screen runs at).
+        val recommendedRefresh = DisplayRate.choose(modes, fps)
         val override = prefs.refreshOverride().get()
         val refresh = if (override > 0f) modes.minByOrNull { abs(it.hz - override) } ?: recommendedRefresh else recommendedRefresh
         val exactCadence = refresh != null && fps > 0 && isExact(refresh.hz, fps)
@@ -233,37 +223,9 @@ object PlaybackOptimizer {
         return VideoInfo(fps, w, h, codec, hwdec)
     }
 
-    private fun apply(activity: Activity, surfaceView: SurfaceView, mpv: MPV, plan: PlaybackPlan, prefs: OptimizerPreferences) {
-        val fps = plan.video.fps
-        val refresh = plan.refresh
-        // 1. Screen: pin the display mode and tell the surface the source rate.
-        runCatching {
-            val params = activity.window.attributes
-            params.preferredDisplayModeId = refresh?.id ?: 0
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) params.preferredRefreshRate = refresh?.hz ?: 0f
-            activity.window.attributes = params
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val surface = surfaceView.holder?.surface
-            if (surface != null && surface.isValid) {
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        surface.setFrameRate(
-                            fps.toFloat(),
-                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                            if (prefs.allowModeSwitch().get()) {
-                                Surface.CHANGE_FRAME_RATE_ALWAYS
-                            } else {
-                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
-                            },
-                        )
-                    } else {
-                        surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-                    }
-                }
-            }
-        }
-        // 2. Pacing.
+    private fun apply(activity: Activity, mpv: MPV, plan: PlaybackPlan) {
+        // The screen and the rate mpv is told are DisplayRate's job.
+        // 1. Pacing.
         runCatching {
             when (plan.sync) {
                 SyncMode.AUDIO, SyncMode.AUTO -> {
@@ -281,7 +243,7 @@ object PlaybackOptimizer {
                 }
             }
         }
-        // 3. Scaling and decoder fallbacks.
+        // 2. Scaling and decoder fallbacks.
         Smoothness.setImageQuality(activity, mpv, plan.quality)
         runCatching {
             mpv.setPropertyString("framedrop", if (plan.decoderFrameDrop) "decoder+vo" else "vo")
@@ -315,14 +277,13 @@ object PlaybackOptimizer {
 
     /**
      * Runs while the player is visible: plans each new video, applies the plan, and adapts it if
-     * frames drop. Falls back to plain frame-rate hints when the optimizer is off.
+     * frames drop. The screen rate is set by DisplayRate.
      */
-    suspend fun run(activity: Activity, surfaceView: SurfaceView, mpv: () -> MPV?) {
+    suspend fun run(activity: Activity, mpv: () -> MPV?) {
         val prefs = OptimizerPreferences()
         val smooth = SmoothnessPreferences()
         var lastKey = ""
         var lastDrops = -1
-        var overrideHz = -1f
         var firstCheckAt = 0L
         pendingApply = true
         while (true) {
@@ -348,21 +309,9 @@ object PlaybackOptimizer {
             val plan = _plan.value ?: continue
             if (pendingApply) {
                 pendingApply = false
-                apply(activity, surfaceView, m, plan, prefs)
+                apply(activity, m, plan)
             }
-            // Tell mpv the exact refresh only once the screen has really switched to it; if the
-            // phone refused the switch, mpv keeps measuring the real one.
-            val actual = activity.currentDisplay()?.refreshRate ?: 0f
-            appliedHz = actual
-            val desired = plan.refresh?.hz ?: 0f
-            val locked = plan.sync == SyncMode.LOCKED || plan.sync == SyncMode.LOCKED_SMOOTH
-            val wanted = if (locked && desired > 0f && abs(actual - desired) < 0.6f) desired else 0f
-            if (wanted != overrideHz) {
-                overrideHz = wanted
-                val value = "%.3f".format(java.util.Locale.ROOT, wanted)
-                runCatching { m.setPropertyString("display-fps-override", value) }
-                runCatching { m.setPropertyString("override-display-fps", value) }
-            }
+            appliedHz = activity.currentDisplay()?.refreshRate ?: 0f
 
             // Adaptive step-down: only while playing, after the first seconds of a video.
             if (!prefs.adaptive().get()) continue

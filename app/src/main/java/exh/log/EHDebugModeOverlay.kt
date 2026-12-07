@@ -31,6 +31,7 @@ import java.util.Locale
 fun InterpolationStatsOverlay() {
     val activity = LocalContext.current as? PlayerActivity
     val mpv = activity?.viewModel?.mpv
+    val optimizerPrefs = remember { yomira.player.OptimizerPreferences() }
     LaunchedEffect(Unit) {
         while (true) {
             PlayerStats.estimatedVfFps.value = mpv?.getPropertyDouble("estimated-vf-fps") ?: 0.0
@@ -40,6 +41,15 @@ fun InterpolationStatsOverlay() {
             PlayerStats.displayFps.value = mpv?.getPropertyDouble("display-fps") ?: 0.0
             PlayerStats.panelHz.value = activity?.let { yomira.player.PlaybackOptimizer.refreshRate(it).toDouble() } ?: 0.0
             PlayerStats.estimatedDisplayFps.value = mpv?.getPropertyDouble("estimated-display-fps") ?: 0.0
+            PlayerStats.askedHz.value = yomira.player.DisplayRate.requestedHz.toDouble()
+            PlayerStats.screenModes.value = yomira.player.DisplayRate.availableHz.sorted()
+                .joinToString("/") { "%.0f".format(Locale.ROOT, it) }
+            val optimizerOn = optimizerPrefs.enabled().get()
+            PlayerStats.rateBy.value = when {
+                yomira.player.DisplayRate.userRate -> "you (FORCE FPS)"
+                optimizerOn -> "Yomira (optimizer on)"
+                else -> "Yomira (optimizer off)"
+            }
 
             PlayerStats.isInterpolating.value = mpv?.getPropertyBoolean("interpolation") ?: false
             PlayerStats.videoSync.value = mpv?.getPropertyString("video-sync") ?: ""
@@ -78,6 +88,9 @@ fun InterpolationStatsOverlay() {
     val decoderDrops by PlayerStats.decoderDrops.collectAsState(0L)
     val displaySyncActive by PlayerStats.displaySyncActive.collectAsState(false)
     val currentVo by PlayerStats.currentVo.collectAsState("")
+    val askedHz by PlayerStats.askedHz.collectAsState(0.0)
+    val screenModes by PlayerStats.screenModes.collectAsState("")
+    val rateBy by PlayerStats.rateBy.collectAsState("")
     
     val hwdec by PlayerStats.hwdec.collectAsState("")
     val videoW by PlayerStats.videoW.collectAsState(0L)
@@ -138,12 +151,20 @@ fun InterpolationStatsOverlay() {
 
         StatLine("Source Rate", "${format.format(finalSourceFps)} fps", baseStyle)
         StatLine("Actual Display", "${format.format(finalActualFps)} fps", baseStyle.copy(color = if (inStep) Color.Green else Color.Red))
-        StatLine("Screen", "${format.format(panelHz)} Hz", baseStyle)
+        // Green when the screen runs at the rate Yomira asked for; red when Android kept another one.
+        val screenAsAsked = askedHz > 0 && kotlin.math.abs(panelHz - askedHz) <= 0.5
+        StatLine(
+            "Screen",
+            "${format.format(panelHz)} Hz (asked ${if (askedHz > 0) format.format(askedHz) else "-"})",
+            baseStyle.copy(color = if (askedHz <= 0) Color.Unspecified else if (screenAsAsked) Color.Green else Color.Red),
+        )
+        StatLine("Modes", screenModes.ifEmpty { "-" }.let { "$it Hz" }, baseStyle)
         StatLine(
             "mpv Refresh",
             if (displayFps > 0) "${format.format(displayFps)} Hz" else "unknown",
             baseStyle.copy(color = if (mpvMatchesPanel) Color.Green else Color.Red),
         )
+        StatLine("Rate by", rateBy.ifEmpty { "-" }, baseStyle)
 
         Spacer(Modifier.height(8.dp))
 

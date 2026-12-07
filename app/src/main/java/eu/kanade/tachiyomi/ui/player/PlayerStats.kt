@@ -39,6 +39,13 @@ object PlayerStats {
     val displaySyncActive = MutableStateFlow(false)
     val currentVo = MutableStateFlow("")
 
+    /** The rate Yomira asked the screen for (0: left to the system) and the rates it offers. */
+    val askedHz = MutableStateFlow(0.0)
+    val screenModes = MutableStateFlow("")
+
+    /** Who set the refresh rate mpv paces against. */
+    val rateBy = MutableStateFlow("")
+
     fun reset() {
         estimatedVfFps.value = 0.0
         videoParamsFps.value = 0.0
@@ -68,5 +75,8 @@ object PlayerStats {
         decoderDrops.value = 0L
         displaySyncActive.value = false
         currentVo.value = ""
+        askedHz.value = 0.0
+        screenModes.value = ""
+        rateBy.value = ""
     }
 }

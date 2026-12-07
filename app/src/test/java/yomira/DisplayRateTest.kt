@@ -37,6 +37,16 @@ class DisplayRateTest {
     }
 
     @Test
+    fun `mpv is told the screen rate only when it matches the video`() {
+        assertEquals(60f, DisplayRate.mpvRate(60f, 59.94))
+        assertEquals(60f, DisplayRate.mpvRate(60f, 60.0))
+        assertEquals(0f, DisplayRate.mpvRate(90f, 47.952))
+        assertEquals(0f, DisplayRate.mpvRate(60f, 47.952))
+        assertEquals(0f, DisplayRate.mpvRate(60f, 23.976))
+        assertEquals(0f, DisplayRate.mpvRate(0f, 59.94))
+    }
+
+    @Test
     fun `mpv conf top-level settings are read up to the first profile`() {
         val conf = """
             # AniZen / Samsung A15

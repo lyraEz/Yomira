@@ -1,11 +1,14 @@
-"""RIFE v4.25 frame interpolation (2x), for the optional "smoother motion" step after Anime4K.
+"""RIFE v4.25 frame interpolation, for the optional "smoother motion" step after Anime4K.
 
 The network below is Practical-RIFE's IFNet_HDv3 v4.25 and its warp, by hzwer, under the MIT
 license (https://github.com/hzwer/Practical-RIFE), reduced to inference. The weights are the
 official v4.25 flownet.pkl; the Modal image downloads them and checks their SHA-256.
 
     frames in:  raw RGB24 frames on stdin-like file objects, one after another
-    frames out: frame 0, mid(0, 1), frame 1, mid(1, 2), ... so twice as many as came in
+    frames out: the input at `ratio` times its rate. Output frame k shows source position k / ratio:
+                at 2x frame 0, mid(0, 1), frame 1, ...; at 5/2 (23.976 to 59.94 fps) frame 0,
+                0.4, 0.8, 1.2, 1.6, frame 2, ... where a fraction is a frame RIFE makes between
+                its two neighbours.
 
 MIT License, Copyright (c) 2021 hzwer. Permission is hereby granted, free of charge, to any person
 obtaining a copy of this software and associated documentation files (the "Software"), to deal in
@@ -16,9 +19,11 @@ copyright notice and this permission notice shall be included in all copies or s
 portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
 """
 
+import math
 import os
 import queue
 import threading
+from fractions import Fraction
 
 import torch
 import torch.nn as nn
@@ -106,8 +111,8 @@ class IFNet(nn.Module):
         self.block4 = IFBlock(8 + 4 + 8 + 8, c=32)
         self.encode = Head()
 
-    def forward(self, img0, img1, scale_list=(16, 8, 4, 2, 1)):
-        timestep = img0[:, :1] * 0 + 0.5
+    def forward(self, img0, img1, t=0.5, scale_list=(16, 8, 4, 2, 1)):
+        timestep = img0[:, :1] * 0 + t
         f0, f1 = self.encode(img0), self.encode(img1)
         warped0, warped1 = img0, img1
         flow = mask = feat = None
@@ -143,22 +148,37 @@ class Interpolator:
         return F.pad(t, (0, self.pad_w - self.width, 0, self.pad_h - self.height))
 
     @torch.inference_mode()
-    def middle(self, a, b):
-        """The frame halfway between tensors a and b, as RGB24 bytes."""
+    def between(self, a, b, t):
+        """The frame at position t (0-1) from tensor a towards tensor b, as RGB24 bytes."""
         small_a = F.interpolate(a[:, :, : self.height, : self.width].mean(1, keepdim=True), size=(64, 64), mode="area")
         small_b = F.interpolate(b[:, :, : self.height, : self.width].mean(1, keepdim=True), size=(64, 64), mode="area")
         if (small_a - small_b).abs().mean().item() > CUT_THRESHOLD:
-            out = a
+            # A scene cut: the nearer of the two shots, never a blend of both.
+            out = a if t < 0.5 else b
         else:
-            out = self.net(a, b)
+            out = self.net(a, b, float(t))
         out = out[0, :, : self.height, : self.width].clamp_(0, 1).mul_(255).round_().byte().permute(1, 2, 0)
         return out.contiguous().cpu().numpy().tobytes()
 
+    def middle(self, a, b):
+        return self.between(a, b, 0.5)
 
-def interpolate_stream(reader, writer, width, height, count=None):
-    """Writes 2 * count frames: each input frame, then the middle frame towards the next one. A
-    piece followed by another one is given its next piece's first frame as one extra input frame,
-    used only to interpolate towards. The very last frame is repeated as its own middle frame."""
+
+def output_frames(start, count, ratio):
+    """How many frames a piece of `count` source frames starting at source frame `start` gives at
+    `ratio`: the output frames k with start <= k / ratio < start + count. Pieces put end to end
+    add up to ceil(total * ratio), so the cadence carries on across them."""
+    ratio = Fraction(ratio)
+    return math.ceil((start + count) * ratio) - math.ceil(start * ratio)
+
+
+def interpolate_stream(reader, writer, width, height, count=None, ratio=2, start=0):
+    """Writes the frames of a piece of `count` source frames (all of the stream when None) at
+    `ratio` times their rate; `start` is the piece's first frame in the whole episode, so a piece
+    picks up the cadence where the one before stopped. A piece followed by another one is given its
+    next piece's first frame as one extra input frame, used only to interpolate towards. Past the
+    very last frame, the last frame is held."""
+    ratio = Fraction(ratio)
     size = width * height * 3
     rife = Interpolator(width, height)
     frames = queue.Queue(maxsize=8)
@@ -186,19 +206,33 @@ def interpolate_stream(reader, writer, width, height, count=None):
     writer_thread = threading.Thread(target=write, daemon=True)
     writer_thread.start()
     written = 0
-    previous_bytes = frames.get()
-    previous = rife.to_tensor(previous_bytes) if previous_bytes is not None else None
-    while previous is not None and (count is None or written < 2 * count):
-        current_bytes = frames.get()
-        out.put(previous_bytes)
-        if current_bytes is None:
-            out.put(previous_bytes)  # end of the stream: hold the last frame
-            written += 2
+    # A window on the source: frame `index` and the one after it (None past the end).
+    index = 0
+    first_bytes = frames.get()
+    window = None
+    if first_bytes is not None:
+        second_bytes = frames.get()
+        window = [first_bytes, rife.to_tensor(first_bytes), second_bytes,
+                  rife.to_tensor(second_bytes) if second_bytes is not None else None]
+    k = math.ceil(start * ratio)
+    while window is not None:
+        position = Fraction(k) / ratio - start
+        i = math.floor(position)
+        if count is not None and i >= count:
             break
-        current = rife.to_tensor(current_bytes)
-        out.put(rife.middle(previous, current))
-        written += 2
-        previous, previous_bytes = current, current_bytes
+        while index < i and window[2] is not None:
+            following = frames.get()
+            window = [window[2], window[3], following, rife.to_tensor(following) if following is not None else None]
+            index += 1
+        if index < i:
+            break  # past the last frame of the stream
+        t = position - i
+        if t == 0 or window[2] is None:
+            out.put(window[0])
+        else:
+            out.put(rife.between(window[1], window[3], t))
+        written += 1
+        k += 1
     out.put(None)
     writer_thread.join()
     if errors:

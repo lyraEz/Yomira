@@ -5,7 +5,7 @@
 - process: runs one episode on a CPU machine: fetches the source, splits it into pieces, has
   `piece` run Anime4K on them on several GPUs at once, joins the result and uploads it.
 - piece: Anime4K on one piece, on one GPU (L4 by default).
-- smooth_piece: the same plus RIFE frame interpolation (2x), for jobs with "interpolate"; its
+- smooth_piece: the same plus RIFE frame interpolation (2x, or to 60 fps), for jobs with "interpolate"; its
   image adds PyTorch and the RIFE weights, so plain jobs keep the smaller image.
 
 Modal may stop a GPU machine at any time (preemption) and start the call again elsewhere; only that

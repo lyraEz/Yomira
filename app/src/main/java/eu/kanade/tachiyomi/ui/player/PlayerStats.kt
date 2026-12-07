@@ -27,11 +27,17 @@ object PlayerStats {
     val videoSync = MutableStateFlow("")
     val tscale = MutableStateFlow("")
     val isInterpolating = MutableStateFlow(false)
-    val voPasses = MutableStateFlow(0L)
     val isAdaptiveDowngraded = MutableStateFlow(false)
     
     val delayedFrames = MutableStateFlow(0L)
     val mistime = MutableStateFlow(0.0)
+
+    /** The rate the screen really runs at (Android), next to what mpv uses ([displayFps]). */
+    val panelHz = MutableStateFlow(0.0)
+    val outputDrops = MutableStateFlow(0L)
+    val decoderDrops = MutableStateFlow(0L)
+    val displaySyncActive = MutableStateFlow(false)
+    val currentVo = MutableStateFlow("")
 
     fun reset() {
         estimatedVfFps.value = 0.0
@@ -54,9 +60,13 @@ object PlayerStats {
         videoSync.value = ""
         tscale.value = ""
         isInterpolating.value = false
-        voPasses.value = 0L
         isAdaptiveDowngraded.value = false
         delayedFrames.value = 0L
         mistime.value = 0.0
+        panelHz.value = 0.0
+        outputDrops.value = 0L
+        decoderDrops.value = 0L
+        displaySyncActive.value = false
+        currentVo.value = ""
     }
 }

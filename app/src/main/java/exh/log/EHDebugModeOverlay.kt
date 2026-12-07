@@ -36,17 +36,20 @@ fun InterpolationStatsOverlay() {
             PlayerStats.estimatedVfFps.value = mpv?.getPropertyDouble("estimated-vf-fps") ?: 0.0
             PlayerStats.videoParamsFps.value = mpv?.getPropertyDouble("video-params/fps") ?: 0.0
             PlayerStats.containerFps.value = mpv?.getPropertyDouble("container-fps") ?: 0.0
-            PlayerStats.displayFps.value = mpv?.getPropertyDouble("override-display-fps")
-                ?: mpv?.getPropertyDouble("display-fps")
-                ?: 0.0
+            // What mpv paces against: the override when set, otherwise what it detected.
+            PlayerStats.displayFps.value = mpv?.getPropertyDouble("display-fps") ?: 0.0
+            PlayerStats.panelHz.value = activity?.let { yomira.player.PlaybackOptimizer.refreshRate(it).toDouble() } ?: 0.0
             PlayerStats.estimatedDisplayFps.value = mpv?.getPropertyDouble("estimated-display-fps") ?: 0.0
 
             PlayerStats.isInterpolating.value = mpv?.getPropertyBoolean("interpolation") ?: false
             PlayerStats.videoSync.value = mpv?.getPropertyString("video-sync") ?: ""
             PlayerStats.tscale.value = mpv?.getPropertyString("tscale") ?: ""
             PlayerStats.delayedFrames.value = mpv?.getPropertyInt("vo-delayed-frame-count")?.toLong() ?: 0L
+            PlayerStats.outputDrops.value = mpv?.getPropertyInt("frame-drop-count")?.toLong() ?: 0L
+            PlayerStats.decoderDrops.value = mpv?.getPropertyInt("decoder-frame-drop-count")?.toLong() ?: 0L
+            PlayerStats.displaySyncActive.value = mpv?.getPropertyBoolean("display-sync-active") ?: false
+            PlayerStats.currentVo.value = mpv?.getPropertyString("current-vo") ?: ""
             PlayerStats.mistime.value = mpv?.getPropertyDouble("mistime") ?: 0.0
-            PlayerStats.voPasses.value = (mpv?.getPropertyString("vo-passes")?.toLongOrNull() ?: 0L)
 
             PlayerStats.hwdec.value = mpv?.getPropertyString("hwdec-current") ?: ""
             PlayerStats.videoW.value = mpv?.getPropertyInt("video-params/w")?.toLong() ?: 0L
@@ -70,7 +73,12 @@ fun InterpolationStatsOverlay() {
     val tscale by PlayerStats.tscale.collectAsState("")
     val delayedFrames by PlayerStats.delayedFrames.collectAsState(0L)
     val mistime by PlayerStats.mistime.collectAsState(0.0)
-    val voPasses by PlayerStats.voPasses.collectAsState(0L)
+    val panelHz by PlayerStats.panelHz.collectAsState(0.0)
+    val outputDrops by PlayerStats.outputDrops.collectAsState(0L)
+    val decoderDrops by PlayerStats.decoderDrops.collectAsState(0L)
+    val displaySyncActive by PlayerStats.displaySyncActive.collectAsState(false)
+    val currentVo by PlayerStats.currentVo.collectAsState("")
+    val thermalLight by yomira.player.ThermalGuard.hot.collectAsState()
     
     val hwdec by PlayerStats.hwdec.collectAsState("")
     val videoW by PlayerStats.videoW.collectAsState(0L)
@@ -102,35 +110,53 @@ fun InterpolationStatsOverlay() {
         Text(text = "SMOOTH MOTION DEBUG (PAGE 6)", style = baseStyle.copy(color = Color(0xFF33BBFF)))
         Spacer(Modifier.height(8.dp))
 
-        // Pipeline Logic
-        val isDirect = hwdec == "mediacodec"
-        // Improved detection: Check if output frames > 1 OR display FPS is high OR algorithm is active
-        val isWorking = isInterpolating && !isDirect && (voPasses > 1 || actualFps > (vfFps + 5) || (tscale.isNotEmpty() && tscale != "none"))
-        
+        // Pipeline. Only vo=mediacodec_embed hands frames straight to the screen; with gpu or
+        // gpu-next, hardware-decoded frames still go through mpv's renderer and can be interpolated.
+        val isDirect = currentVo == "mediacodec_embed"
         val statusText = when {
-            isWorking -> "ACTIVE"
             isDirect -> "BYPASSED (Direct HWDEC)"
-            isInterpolating && !isWorking -> "WAITING (Preparing frames)"
-            else -> "OFF"
+            !isInterpolating -> "OFF"
+            displaySyncActive -> "ACTIVE"
+            else -> "NO DISPLAY SYNC"
         }
-        StatLine("Status", statusText, baseStyle.copy(color = if (isDirect) Color.Red else if (statusText == "ACTIVE") Color.Green else Color.Unspecified))
+        val statusColor = when (statusText) {
+            "ACTIVE" -> Color.Green
+            "OFF" -> Color.Unspecified
+            else -> Color.Red
+        }
+        StatLine("Status", statusText, baseStyle.copy(color = statusColor))
         StatLine("Sync Mode", videoSync, baseStyle)
         StatLine("Scaler", tscale.ifEmpty { "none" }, baseStyle)
-        
+        StatLine("Renderer", currentVo.ifEmpty { "-" }, baseStyle)
+
         Spacer(Modifier.height(12.dp))
 
-        // FPS Details with fallbacks
         val finalSourceFps = listOf(sourceFps, containerFps, vfFps).firstOrNull { it > 0.0 } ?: 0.0
         val finalActualFps = if (actualFps > 0) actualFps else vfFps
-        
+        // In step when what mpv measures matches the rate the screen really runs at.
+        val inStep = panelHz > 0 && finalActualFps > 0 && kotlin.math.abs(finalActualFps - panelHz) <= 1.0
+        val mpvMatchesPanel = panelHz > 0 && displayFps > 0 && kotlin.math.abs(displayFps - panelHz) <= 0.5
+
         StatLine("Source Rate", "${format.format(finalSourceFps)} fps", baseStyle)
-        StatLine("Actual Display", "${format.format(finalActualFps)} fps", baseStyle.copy(color = if (finalActualFps >= 58) Color.Green else Color.Unspecified))
-        StatLine("Refresh Rate", "${format.format(displayFps)} Hz", baseStyle)
-        
+        StatLine("Actual Display", "${format.format(finalActualFps)} fps", baseStyle.copy(color = if (inStep) Color.Green else Color.Red))
+        StatLine("Screen", "${format.format(panelHz)} Hz", baseStyle)
+        StatLine(
+            "mpv Refresh",
+            if (displayFps > 0) "${format.format(displayFps)} Hz" else "unknown",
+            baseStyle.copy(color = if (mpvMatchesPanel) Color.Green else Color.Red),
+        )
+
         Spacer(Modifier.height(8.dp))
-        
+
         StatLine("Mistime", "${(mistime * 1000).toInt()} ms", baseStyle)
-        StatLine("Dropped", "$delayedFrames frames", baseStyle.copy(color = if (delayedFrames > 0) Color.Red else Color.Unspecified))
+        val drops = outputDrops + decoderDrops
+        StatLine(
+            "Dropped",
+            "$outputDrops output | $decoderDrops decoder",
+            baseStyle.copy(color = if (drops > 0) Color.Red else Color.Unspecified),
+        )
+        StatLine("Late", "$delayedFrames frames", baseStyle)
+        StatLine("Thermal", yomira.player.ThermalGuard.label() + if (thermalLight) " (light mode on)" else "", baseStyle)
 
         Spacer(Modifier.height(12.dp))
 

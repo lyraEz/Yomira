@@ -13,6 +13,22 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.6] - 2026-12-07
+
+Smoother playback of high frame rate episodes, and mpv.conf settings that really apply.
+
+### Improved
+- The screen switches to the video's frame rate or an exact multiple of it when the phone has one,
+  otherwise to the lowest rate at or above it (a 48 fps episode on a 60/90 Hz phone plays at
+  60 Hz). mpv is told the rate the screen really runs at, so display-resample and interpolation
+  work from the true value.
+- The smooth motion debug page shows the screen's refresh rate next to mpv's, output and decoder
+  drops, whether display sync is active, the renderer, and the thermal state.
+
+### Fixed
+- `vo`, `hwdec` and scaler settings in mpv.conf (such as `vo=gpu`, `hwdec=mediacodec-copy` or
+  `scale=spline36`) were replaced by the player's defaults; mpv.conf now wins.
+
 ## Yomira [1.14.0-beta.5] - 2026-12-07
 
 A fix for downloads that stalled and then closed the app.

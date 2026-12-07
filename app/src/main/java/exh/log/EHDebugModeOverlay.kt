@@ -44,11 +44,11 @@ fun InterpolationStatsOverlay() {
             PlayerStats.askedHz.value = yomira.player.DisplayRate.requestedHz.toDouble()
             PlayerStats.screenModes.value = yomira.player.DisplayRate.availableHz.sorted()
                 .joinToString("/") { "%.0f".format(Locale.ROOT, it) }
-            val optimizerOn = optimizerPrefs.enabled().get()
+            val forced = (mpv?.getPropertyDouble("override-display-fps") ?: 0.0) > 0.0
             PlayerStats.rateBy.value = when {
-                yomira.player.DisplayRate.userRate -> "you (FORCE FPS)"
-                optimizerOn -> "Yomira (optimizer on)"
-                else -> "Yomira (optimizer off)"
+                forced -> "you (FORCE FPS)"
+                optimizerPrefs.enabled().get() -> "mpv measures (optimizer on)"
+                else -> "mpv measures (optimizer off)"
             }
 
             PlayerStats.isInterpolating.value = mpv?.getPropertyBoolean("interpolation") ?: false

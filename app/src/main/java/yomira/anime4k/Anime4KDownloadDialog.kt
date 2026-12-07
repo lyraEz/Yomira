@@ -203,7 +203,7 @@ private fun estimateText(context: Context, measuring: Boolean, estimate: Pair<Lo
     }
 }
 
-/** "Smoother motion (48 fps)": RIFE on the server, with what it costs. */
+/** "Smoother motion (60 fps)": RIFE on the server, with what it costs. */
 @Composable
 private fun SmoothToggle(checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(

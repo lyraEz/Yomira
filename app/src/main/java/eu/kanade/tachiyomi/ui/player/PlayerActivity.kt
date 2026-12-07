@@ -1560,6 +1560,8 @@ class PlayerActivity : BaseActivity() {
         viewModel.restoreAspectRatio()
         // audio extras, A-B loop reset and per-anime speed for every file
         yomira.player.PlayerTools.onFileLoaded(viewModel.mpv, viewModel.currentAnime.value?.id)
+        // no sharpen above 30 fps or on Anime4K episodes: the phone has no time left for it
+        yomira.player.AutoSharpen.onFileLoaded(viewModel.mpv, viewModel.currentVideo.value?.videoUrl)
 
         // aniSkip stuff
         viewModel.viewModelScope.launchIO {

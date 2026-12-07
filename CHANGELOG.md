@@ -13,6 +13,15 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.5] - 2026-12-07
+
+A fix for downloads that stalled and then closed the app.
+
+### Fixed
+- Downloading an episode from some sources no longer stalls and closes the app for lack of memory.
+  Each piece of the video now goes straight to storage as it arrives instead of being held in
+  memory first.
+
 ## Yomira [1.14.0-beta.4] - 2026-12-07
 
 Faster downloads of cloud-enhanced episodes.

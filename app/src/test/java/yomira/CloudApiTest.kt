@@ -19,6 +19,7 @@ import yomira.anime4k.EnhancedDownloads
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import kotlin.concurrent.thread
 
 /** CloudApi against a stand-in of the Worker (cloud/worker), on a local HTTP server. */
@@ -31,28 +32,32 @@ class CloudApiTest {
     private val key = "test-key-0123456789"
 
     // A minimal HTTP/1.1 server (unit tests run against android.jar, without the JDK's HttpServer).
+    // A client may close its connection before reading the whole answer (a cancelled piece, or a
+    // 200 to a range request); that ends only this connection, not the server.
     init {
         thread(isDaemon = true) {
             while (!server.isClosed) {
                 val socket = runCatching { server.accept() }.getOrNull() ?: break
-                socket.use { client ->
-                    val input = client.getInputStream().buffered()
-                    fun line() = generateSequence { input.read().takeIf { it >= 0 } }
-                        .takeWhile { it != '\n'.code }.map { it.toChar() }.joinToString("").trimEnd('\r')
-                    val (method, path) = line().split(" ")
-                    val headers = generateSequence { line().takeIf { it.isNotEmpty() } }
-                        .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
-                    val body = ByteArray(headers["content-length"]?.toInt() ?: 0).also { input.readNBytesCompat(it) }.decodeToString()
-                    requests += "$method $path $body"
-                    val handler = handlers.entries.firstOrNull { path.substringBefore('?') == it.key }?.value
-                    val (code, bytes) = handler?.invoke(method, body, headers["authorization"], headers["range"]) ?: (404 to ByteArray(0))
-                    val out = client.getOutputStream()
-                    out.write("HTTP/1.1 $code X\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.write(bytes)
-                    out.flush()
-                }
+                runCatching { socket.use(::serve) }
             }
         }
+    }
+
+    private fun serve(client: Socket) {
+        val input = client.getInputStream().buffered()
+        fun line() = generateSequence { input.read().takeIf { it >= 0 } }
+            .takeWhile { it != '\n'.code }.map { it.toChar() }.joinToString("").trimEnd('\r')
+        val (method, path) = line().split(" ")
+        val headers = generateSequence { line().takeIf { it.isNotEmpty() } }
+            .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+        val body = ByteArray(headers["content-length"]?.toInt() ?: 0).also { input.readNBytesCompat(it) }.decodeToString()
+        requests += "$method $path $body"
+        val handler = handlers.entries.firstOrNull { path.substringBefore('?') == it.key }?.value
+        val (code, bytes) = handler?.invoke(method, body, headers["authorization"], headers["range"]) ?: (404 to ByteArray(0))
+        val out = client.getOutputStream()
+        out.write("HTTP/1.1 $code X\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+        out.write(bytes)
+        out.flush()
     }
 
     private fun java.io.InputStream.readNBytesCompat(target: ByteArray) {

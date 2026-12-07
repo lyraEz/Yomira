@@ -91,6 +91,12 @@ Both live in `app/build.gradle.kts` (`defaultConfig`).
    the phone's architecture. The text shown in the app and on the release page comes from that
    `CHANGELOG.md` section (`scripts/yomira/release-notes.py`).
 
+To keep a release quick, the branch is merged as soon as the checks pass locally
+(`./gradlew :app:compileDebugKotlin`, the unit tests for what changed, `spotlessCheck`, `detekt`),
+without waiting for CI on the pull request: it runs the same checks. CI still runs on `main` next
+to the release build, and a failure there is fixed right away. The release build compiles
+everything again, so a broken build fails before anything is published.
+
 Pushes without a version change publish nothing. To fix the text of a published release, edit
 `CHANGELOG.md`, push and run the workflow by hand with **update_notes** checked.
 

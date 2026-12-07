@@ -105,8 +105,16 @@ object Smoothness {
         }
     }
 
-    /** Options read once when mpv starts. */
-    fun applyMpvOptions(context: Context, mpv: MPV?, prefs: SmoothnessPreferences = SmoothnessPreferences()) {
+    /**
+     * Options read once when mpv starts. mpv.conf has already been read at this point, so a
+     * setting the user wrote there ([userConf]) is not replaced.
+     */
+    fun applyMpvOptions(
+        context: Context,
+        mpv: MPV?,
+        userConf: Map<String, String> = emptyMap(),
+        prefs: SmoothnessPreferences = SmoothnessPreferences(),
+    ) {
         mpv ?: return
         // Only what the user changed is applied; everything else stays on the player's light
         // "fast" profile set in AniyomiMPVView.
@@ -138,9 +146,9 @@ object Smoothness {
             if (prefs.deinterlace().get()) add("deinterlace" to "auto")
         }.forEach { (key, value) -> runCatching { mpv.setOptionString(key, value) } }
         if (prefs.smoothMotion().get()) {
-            mpv.setOptionString("video-sync", "display-resample")
-            mpv.setOptionString("interpolation", "yes")
-            mpv.setOptionString("tscale", "oversample")
+            listOf("video-sync" to "display-resample", "interpolation" to "yes", "tscale" to "oversample")
+                .filter { (key, _) -> key !in userConf }
+                .forEach { (key, value) -> runCatching { mpv.setOptionString(key, value) } }
         }
     }
 

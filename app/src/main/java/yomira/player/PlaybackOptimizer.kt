@@ -118,7 +118,10 @@ object PlaybackOptimizer {
 
     private fun multiple(hz: Float, fps: Double): Double = hz / fps
 
-    private fun isExact(hz: Float, fps: Double): Boolean {
+    /** The rate the screen runs at now. */
+    fun refreshRate(activity: Activity): Float = activity.currentDisplay()?.refreshRate ?: 0f
+
+    internal fun isExact(hz: Float, fps: Double): Boolean {
         val ratio = multiple(hz, fps)
         return ratio >= 0.99 && abs(ratio - ratio.roundToInt()) < 0.012
     }

@@ -13,6 +13,16 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.8] - 2026-12-07
+
+A fix for episodes that stalled and closed the player in beta.7.
+
+### Fixed
+- Episodes no longer stall and close the player a few seconds after they start. Beta.7 gave mpv
+  the screen's refresh rate, which turned on display sync: with interpolation and shaders every
+  refresh became a rendered frame, more than some phones can draw. mpv measures the rate itself
+  again, and the screen rate is requested once per change.
+
 ## Yomira [1.14.0-beta.7] - 2026-12-07
 
 Refresh rate matching that also works with the playback optimizer on, and no more thermal mode.

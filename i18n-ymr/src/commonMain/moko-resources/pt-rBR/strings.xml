@@ -686,6 +686,7 @@
     <string name="a4k_cloud_stage_processing">A+A no servidor %1$d%%</string>
     <string name="a4k_cloud_stage_processing_eta">A+A no servidor %1$d%% · faltam cerca de %2$s</string>
     <string name="a4k_cloud_stage_downloading">Baixando o resultado %1$d%%</string>
+    <string name="a4k_cloud_stage_saving">Salvando na pasta de downloads %1$d%%</string>
     <string name="a4k_download_cloud">Anime4K A+A (HQ) no servidor</string>
     <string name="a4k_download_cloud_summary">Recomendado. Processado numa GPU e baixado pronto para assistir: minutos por episódio, na hora se já foi processado. O celular não faz nada pesado.</string>
     <string name="a4k_download_smooth">Movimento mais fluido (60 fps)</string>

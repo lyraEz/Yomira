@@ -130,7 +130,16 @@ class CloudEnhanceWorker(context: Context, params: WorkerParameters) : Coroutine
             )
             val result = File(workDir, "result.mkv")
             if (!part.renameTo(result)) throw IOException("could not keep the result")
-            EnhancedDownloads.deliver(context, job, result)
+            // A large result takes a while to copy into the download folder: shown, not stuck at 99%.
+            show(job.id, CloudStage.SAVING, 0.0)
+            lastShown = 0L
+            EnhancedDownloads.deliver(context, job, result) { fraction ->
+                val now = System.currentTimeMillis()
+                if (now - lastShown > UI_UPDATE_MS) {
+                    lastShown = now
+                    show(job.id, CloudStage.SAVING, fraction)
+                }
+            }
             update(job.id) { it.copy(state = JobState.DONE, message = null, stage = null, etaSeconds = null, doneFrames = it.totalFrames) }
             workDir.deleteRecursively()
             Outcome.Done
@@ -222,6 +231,7 @@ class CloudEnhanceWorker(context: Context, params: WorkerParameters) : Coroutine
                 context.stringResource(YMR.strings.a4k_cloud_stage_processing, percent)
             }
             CloudStage.DOWNLOADING -> context.stringResource(YMR.strings.a4k_cloud_stage_downloading, percent)
+            CloudStage.SAVING -> context.stringResource(YMR.strings.a4k_cloud_stage_saving, percent)
         }
         update(id) {
             if (it.state == JobState.PAUSED) {
@@ -253,4 +263,4 @@ class CloudEnhanceWorker(context: Context, params: WorkerParameters) : Coroutine
 }
 
 /** What a cloud job is doing, shown in the queue and the notification. */
-enum class CloudStage { HASHING, UPLOADING, QUEUED, STARTING, PROCESSING, DOWNLOADING }
+enum class CloudStage { HASHING, UPLOADING, QUEUED, STARTING, PROCESSING, DOWNLOADING, SAVING }

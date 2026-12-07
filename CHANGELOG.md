@@ -13,6 +13,24 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.9] - 2026-12-07
+
+Display sync is back, smoother motion now runs at 60 fps, and enhanced episodes no longer flash white.
+
+### Changed
+- Smoother motion makes 60 fps episodes (59.94 fps from a 23.976 fps source), one frame per refresh
+  of a 60 Hz screen. The download dialog says "Smoother motion (60 fps)".
+
+### Fixed
+- Output frame drops on every video, enhanced or not. mpv cannot measure the screen's refresh rate
+  on Android, and since beta.8 it was never told, so display sync stayed off. mpv gets the screen's
+  real rate again. If a phone cannot keep up with display sync (playback stops moving or frames keep
+  coming late), it is turned off for the rest of that video instead of stalling the player.
+- White frames with only the line art after scene cuts in 60 fps smoother motion episodes. Episodes
+  made with the bug need to be enhanced again.
+- A cloud episode no longer seems stuck at "Downloading the result 99%": copying it into the download
+  folder now shows its own progress.
+
 ## Yomira [1.14.0-beta.8] - 2026-12-07
 
 A fix for episodes that stalled and closed the player in beta.7.

@@ -49,6 +49,9 @@ open /* SY <-- */ class NetworkHelper(
             // and forces the retry loop to resume from the last byte.
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
+            // Video bytes never belong in the small HTTP cache: writing every segment there and
+            // evicting it again only slowed the download threads down.
+            .cache(null)
             .build()
     }
 

@@ -1112,22 +1112,49 @@ class Downloader(
                         retry(times = 5) {
                             client.newCall(Request.Builder().url(seg.second).headers(headers).build()).execute().use { res ->
                                 if (!res.isSuccessful) throw IOException("Segment failed: ${res.code}")
-                                var data = res.body?.bytes() ?: throw IOException("Empty segment")
+                                val source = res.body?.source() ?: throw IOException("Empty segment")
 
-                                coroutineContext.ensureActive()
-
-                                // THREAD-SAFE AES DECRYPTION WITH CORRECT SEQUENCE IV
-                                if (secretKey != null) {
+                                // AES-128 with the segment's sequence number as IV
+                                val cipher = secretKey?.let { key ->
                                     val seqNum = mediaSequence + seg.first
                                     val ivBytes = java.nio.ByteBuffer.allocate(16).putLong(8, seqNum.toLong()).array()
-                                    val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-                                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, javax.crypto.spec.IvParameterSpec(ivBytes))
-                                    data = cipher.doFinal(data)
+                                    javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                                        init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.IvParameterSpec(ivBytes))
+                                    }
                                 }
 
-                                java.io.FileOutputStream(segmentFile).use { it.write(data) }
+                                // Streamed to disk: holding whole segments in memory, several threads at
+                                // once, ran the app out of memory on long segments. The segment gets its
+                                // final name only once complete, so a resume never takes a partial one.
+                                val partialFile = File(sandboxDir, "seg_${seg.first}.part.tmp")
+                                var written = 0L
+                                java.io.FileOutputStream(partialFile).use { out ->
+                                    val buffer = BufferPool.obtain()
+                                    try {
+                                        var read: Int
+                                        while (source.read(buffer).also { read = it } != -1) {
+                                            coroutineContext.ensureActive()
+                                            if (cipher == null) {
+                                                out.write(buffer, 0, read)
+                                                written += read
+                                            } else {
+                                                cipher.update(buffer, 0, read)?.let {
+                                                    out.write(it)
+                                                    written += it.size
+                                                }
+                                            }
+                                        }
+                                        cipher?.doFinal()?.let {
+                                            out.write(it)
+                                            written += it.size
+                                        }
+                                    } finally {
+                                        BufferPool.recycle(buffer)
+                                    }
+                                }
+                                if (!partialFile.renameTo(segmentFile)) throw IOException("Could not save segment ${seg.first}")
                                 downloadedCount.increment()
-                                downloadedBytes.add(data.size.toLong())
+                                downloadedBytes.add(written)
 
                                 val currentCount = downloadedCount.sum().toInt()
                                 download.downloadedSegments = currentCount

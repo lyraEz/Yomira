@@ -9,6 +9,7 @@ The job comes from the Worker (see ../worker): where to read the source, where t
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from fractions import Fraction
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -235,14 +237,24 @@ SWS_MATRIX = {"bt709": "bt709", "smpte170m": "smpte170m", "bt470bg": "bt601", "s
               "bt2020nc": "bt2020", "bt2020c": "bt2020", "fcc": "fcc"}
 
 
-def doubled_rate(rate):
+def scaled_rate(rate, ratio):
     num, _, den = rate.partition("/")
-    return f"{int(num) * 2}/{int(den or 1)}"
+    scaled = Fraction(int(num), int(den or 1)) * Fraction(ratio)
+    return f"{scaled.numerator}/{scaled.denominator}"
+
+
+def interpolation_ratio(fps, target_fps=None):
+    """How many output frames per source frame: 2 by default, or the simple ratio that takes the
+    source to target_fps (23.976 fps to 60: 5/2, which gives 59.94 fps; 29.97: 2; 25: 12/5)."""
+    if not target_fps or not fps:
+        return Fraction(2)
+    return max(Fraction(1), Fraction(target_fps / fps).limit_denominator(5))
 
 
 def interpolated_commands(task, chunk, shader, use_nvenc):
     """(decoder, encoder): Anime4K frames out as RGB for RIFE, and RIFE's frames back into NVENC."""
     w, h, color = task["width"], task["height"], task["color"]
+    ratio = Fraction(task.get("ratio", "2"))
     matrix = SWS_MATRIX.get(color["colorspace"], "bt709")
     source_chunk = dict(chunk)
     if chunk["frames"] and chunk["duration"] is not None:
@@ -256,18 +268,30 @@ def interpolated_commands(task, chunk, shader, use_nvenc):
     decoder = [a for a in decoder if a not in ("-progress", "pipe:1", "-nostats")]
     encoder = [
         "ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", doubled_rate(task["rate"]), "-i", "-",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", scaled_rate(task["rate"], ratio), "-i", "-",
         "-vf", f"scale=out_color_matrix={matrix}:out_range={color['range']},format=yuv420p",
         *encoder_args(use_nvenc),
         "-colorspace", color["colorspace"], "-color_primaries", color["color_primaries"],
         "-color_trc", color["color_trc"], "-color_range", color["range"],
-        "-metadata:s:v:0", f"title={TITLE} + RIFE v4.25 2x",
+        "-metadata:s:v:0", f"title={TITLE} + RIFE v4.25 {ratio_label(ratio)}",
         "-progress", "pipe:1", "-nostats", task["dst"],
     ]
     return decoder, encoder
 
 
-def run_interpolated(decoder_cmd, encoder_cmd, width, height, frames, on_frames):
+def output_frames(start, count, ratio):
+    """Frames out of a piece of `count` source frames starting at source frame `start` (the same
+    count as rife.output_frames, which needs torch to import)."""
+    ratio = Fraction(ratio)
+    return math.ceil((start + count) * ratio) - math.ceil(start * ratio)
+
+
+def ratio_label(ratio):
+    ratio = Fraction(ratio)
+    return f"{ratio.numerator}x" if ratio.denominator == 1 else f"{float(ratio):g}x"
+
+
+def run_interpolated(decoder_cmd, encoder_cmd, width, height, frames, on_frames, ratio=2, start=0):
     import rife
 
     decoder = subprocess.Popen(decoder_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -284,11 +308,11 @@ def run_interpolated(decoder_cmd, encoder_cmd, width, height, frames, on_frames)
             if key == "frame" and value.isdigit():
                 frame = int(value)
             elif key == "progress":
-                on_frames(frame // 2)
+                on_frames(int(frame / ratio))
 
     threading.Thread(target=progress, daemon=True).start()
     try:
-        written = rife.interpolate_stream(decoder.stdout, encoder.stdin, width, height, frames)
+        written = rife.interpolate_stream(decoder.stdout, encoder.stdin, width, height, frames, ratio, start)
     except (BrokenPipeError, OSError) as e:
         written = None
         log(f"interpolation stopped: {e!r}")
@@ -339,7 +363,7 @@ def plan_chunks(src, info, max_chunks, chunk_seconds):
     """Pieces as [{index, ss, frames, startPts, duration}]. ss is the input seek (None for the first
     piece), duration the source time the piece covers (None for the last). One piece when the
     episode is short or its timestamps are unusable."""
-    whole = [{"index": 0, "ss": None, "frames": None, "startPts": None, "duration": None}]
+    whole = [{"index": 0, "start": 0, "ss": None, "frames": None, "startPts": None, "duration": None}]
     stamps = video_timestamps(src)
     if stamps is None:
         log("no usable timestamps: the episode is processed in one piece")
@@ -356,7 +380,7 @@ def plan_chunks(src, info, max_chunks, chunk_seconds):
         if i is not None and i > starts[-1]:
             starts.append(i)
     if len(starts) == 1:
-        return [{"index": 0, "ss": None, "frames": len(times), "startPts": times[0], "duration": None}]
+        return [{"index": 0, "start": 0, "ss": None, "frames": len(times), "startPts": times[0], "duration": None}]
     chunks = []
     file_start = info["start"]
     for n, first in enumerate(starts):
@@ -365,6 +389,7 @@ def plan_chunks(src, info, max_chunks, chunk_seconds):
         ss = None if first == 0 else max(0.0, times[first] - file_start - (times[first] - times[first - 1]) / 2)
         chunks.append({
             "index": n,
+            "start": first,
             "ss": None if ss is None else round(ss, 6),
             "frames": end - first,
             "startPts": times[first],
@@ -452,8 +477,10 @@ def encode_chunk(task, on_frames=None):
     if task.get("interpolate"):
         decoder, encoder = interpolated_commands(task, chunk, shader, machine["nvenc"])
         log(" ".join(decoder) + " | rife | " + " ".join(encoder))
-        run_interpolated(decoder, encoder, task["width"], task["height"], chunk["frames"], on_frames)
-        expected = expected and 2 * expected
+        ratio = Fraction(task.get("ratio", "2"))
+        start = chunk.get("start", 0)
+        run_interpolated(decoder, encoder, task["width"], task["height"], chunk["frames"], on_frames, ratio, start)
+        expected = expected and output_frames(start, expected, ratio)
     else:
         input_args, video_args = anime4k_args(shader, task["width"], task["height"], machine["nvenc"], task["color"])
         cmd = chunk_command(task["src"], task["dst"], chunk, input_args, video_args)
@@ -711,9 +738,12 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
         frames = sum(c["frames"] for c in chunks) if chunks[0]["frames"] else None
         log(f"{len(chunks)} pieces: {[c['frames'] for c in chunks]}")
         interpolate = bool(job.get("interpolate"))
+        ratio = interpolation_ratio(info["fps"], job.get("interpolateFps")) if interpolate else Fraction(1)
+        if interpolate:
+            log(f"interpolation: {ratio} ({info['fps']:.3f} fps to {info['fps'] * ratio:.3f})")
         tasks = [{"src": src, "dst": os.path.join(shared, f"piece-{c['index']:03d}.mkv"), "chunk": c,
                   "preset": preset, "width": out_w, "height": out_h, "color": info["color"],
-                  "interpolate": interpolate, "rate": info["rate"]} for c in chunks]
+                  "interpolate": interpolate, "rate": info["rate"], "ratio": str(ratio)} for c in chunks]
 
         reporter.send("progress", stage="processing", progress=0, width=out_w, height=out_h)
         processing = time.time()
@@ -725,7 +755,7 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
 
         dst = os.path.join(local, "output.mkv")
         assemble(src, info, chunks, [t["dst"] for t in tasks], dst, local)
-        check_result(info, dst, out_w, out_h, frames and (2 * frames if interpolate else frames))
+        check_result(info, dst, out_w, out_h, frames and output_frames(0, frames, ratio))
         size = os.path.getsize(dst)
 
         reporter.send("progress", stage="uploading", progress=1)

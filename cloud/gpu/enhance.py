@@ -408,6 +408,40 @@ def chunk_command(src, dst, chunk, input_args, video_args):
     return cmd + [*video_args, "-an", "-sn", "-dn", "-progress", "pipe:1", "-nostats", dst]
 
 
+# Subtitles Matroska holds as they are; MP4's text subtitles (mov_text) become SubRip.
+MKV_SUBTITLES = {"ass", "ssa", "subrip", "srt", "text", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle",
+                 "dvb_subtitle", "hdmv_text_subtitle", "arib_caption"}
+TEXT_SUBTITLES = {"mov_text"}
+
+
+def subtitle_streams(src):
+    """(index, codec) of the source's subtitles that go into the result, in order."""
+    result = run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "stream=index,codec_name",
+                  "-of", "json", src], timeout=120)
+    try:
+        streams = json.loads(result.stdout or "{}").get("streams", [])
+    except ValueError:
+        streams = []
+    kept = []
+    for stream in streams:
+        codec = stream.get("codec_name")
+        if codec in MKV_SUBTITLES or codec in TEXT_SUBTITLES:
+            kept.append((stream["index"], codec))
+        else:
+            log(f"subtitle stream {stream.get('index')} ({codec}) left out: Matroska cannot hold it")
+    return kept
+
+
+def subtitle_maps(src):
+    return [arg for index, _ in subtitle_streams(src) for arg in ("-map", f"1:{index}")]
+
+
+def subtitle_codecs(src):
+    """After "-c copy": SubRip for the subtitles Matroska cannot copy."""
+    return [arg for n, (_, codec) in enumerate(subtitle_streams(src)) if codec in TEXT_SUBTITLES
+            for arg in (f"-c:s:{n}", "srt")]
+
+
 def assemble(src, info, chunks, pieces, dst, workdir):
     """Joins the pieces' pictures and puts back the source's audio, subtitles, fonts and chapters."""
     listing = os.path.join(workdir, "pieces.txt")
@@ -422,8 +456,8 @@ def assemble(src, info, chunks, pieces, dst, workdir):
     result = run([
         "ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error",
         "-itsoffset", f"{offset:.6f}", "-f", "concat", "-safe", "0", "-i", listing, "-i", src,
-        "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map", "1:t?",
-        "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", dst,
+        "-map", "0:v:0", "-map", "1:a?", *subtitle_maps(src), "-map", "1:t?",
+        "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", *subtitle_codecs(src), dst,
     ], timeout=3600)
     if result.returncode != 0:
         raise JobError("could not join the pieces: " + result.stderr.strip()[-300:])

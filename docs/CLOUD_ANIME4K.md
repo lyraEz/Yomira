@@ -64,7 +64,8 @@ ffmpeg -init_hw_device vulkan=vk -filter_hw_device vk -i source.mkv \
   With the default 1440p limit, 720p becomes 1440p and 1080p is restored at 1440p. With 2160p,
   1080p becomes 2160p. Changing the limit is a different result, cached separately.
 - **Streams:** audio, subtitles (ASS/SRT) and attached fonts are copied, never re-encoded. The
-  output is MKV, which holds all of them.
+  output is MKV, which holds all of them except an MP4's text subtitles (mov_text): those become
+  SubRip, same text and times.
 - **Colour:** an untagged source gets the tags players assume for its size, so the bigger output
   is not shown with a different matrix.
 - **Software fallback:** without NVENC the script encodes with libx265 on the CPU. That is correct

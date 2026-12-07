@@ -452,7 +452,7 @@ class PlayerActivity : BaseActivity() {
         // match the screen's refresh rate to the video's frame rate
         lifecycleScope.launch {
             repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-                launch { yomira.player.Smoothness.frameRateLoop(player, { viewModel.mpv }) }
+                launch { yomira.player.DisplayRate.run(this@PlayerActivity, player, { viewModel.mpv }) }
                 launch { yomira.player.PlaybackOptimizer.run(this@PlayerActivity, player, { viewModel.mpv }) }
                 launch { yomira.player.ThermalGuard.watch(this@PlayerActivity, { viewModel.mpv }) }
                 // Watch time of the day (only while the video plays).

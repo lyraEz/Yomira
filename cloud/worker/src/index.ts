@@ -318,7 +318,8 @@ async function dispatch(env: Env, job: Job, origin: string): Promise<void> {
     attempt: job.attempts,
     preset: basePreset(job.preset),
     interpolate: isSmooth(job.preset),
-    interpolateFps: job.preset.endsWith(SMOOTH60_SUFFIX) ? 60 : undefined,
+    // 0: twice the source rate.
+    interpolateFps: job.preset.endsWith(SMOOTH60_SUFFIX) ? 60 : 0,
     maxHeight: job.max_height,
     source,
     output: {

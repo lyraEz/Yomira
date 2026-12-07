@@ -22,11 +22,14 @@ import modal
 GPU = os.environ.get("A4K_GPU", "L4")
 MAX_GPUS = int(os.environ.get("A4K_MAX_GPUS", "8"))
 SHARED = "/shared"
+# Frame rate of smoother motion for jobs that do not say (the Worker's SMOOTH_FPS sends it): one
+# frame per refresh of a 60 Hz screen. Empty for twice the source rate.
+SMOOTH_FPS = os.environ.get("A4K_SMOOTH_FPS", "60")
 
 gpu_image = (
     modal.Image.from_dockerfile("Dockerfile", add_python="3.12")
     .pip_install("requests==2.32.3")
-    .env({"NVIDIA_DRIVER_CAPABILITIES": "all"})
+    .env({"NVIDIA_DRIVER_CAPABILITIES": "all", "A4K_SMOOTH_FPS": SMOOTH_FPS})
     .add_local_python_source("enhance")
     .add_local_dir("shaders", "/root/shaders")
 )

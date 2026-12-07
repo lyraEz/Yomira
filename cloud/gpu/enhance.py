@@ -738,7 +738,9 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
         frames = sum(c["frames"] for c in chunks) if chunks[0]["frames"] else None
         log(f"{len(chunks)} pieces: {[c['frames'] for c in chunks]}")
         interpolate = bool(job.get("interpolate"))
-        ratio = interpolation_ratio(info["fps"], job.get("interpolateFps")) if interpolate else Fraction(1)
+        # The Worker says which rate (0: twice the source); older Workers leave it to this machine.
+        target_fps = job["interpolateFps"] if "interpolateFps" in job else float(os.environ.get("A4K_SMOOTH_FPS") or 0)
+        ratio = interpolation_ratio(info["fps"], target_fps) if interpolate else Fraction(1)
         if interpolate:
             log(f"interpolation: {ratio} ({info['fps']:.3f} fps to {info['fps'] * ratio:.3f})")
         tasks = [{"src": src, "dst": os.path.join(shared, f"piece-{c['index']:03d}.mkv"), "chunk": c,

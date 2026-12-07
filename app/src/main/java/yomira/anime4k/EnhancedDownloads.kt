@@ -141,7 +141,7 @@ object EnhancedDownloads {
     }
 
     /** Puts the result next to the original, then removes the original if the settings say so. */
-    fun deliver(context: Context, job: EnhanceJob, output: File) {
+    fun deliver(context: Context, job: EnhanceJob, output: File, progress: (Double) -> Unit = {}) {
         val dir = job.targetDir?.let { UniFile.fromUri(context, Uri.parse(it)) }
             ?.takeIf { it.exists() } ?: throw IOException("the download folder is gone")
         val base = job.videoBaseName ?: "episode"
@@ -149,7 +149,20 @@ object EnhancedDownloads {
         dir.findFile(name)?.delete()
         val target = dir.createFile(name) ?: throw IOException("could not create $name")
         try {
-            output.inputStream().use { from -> target.openOutputStream().use { to -> from.copyTo(to, 1 shl 20) } }
+            val total = output.length().coerceAtLeast(1)
+            output.inputStream().use { from ->
+                target.openOutputStream().use { to ->
+                    val buffer = ByteArray(1 shl 20)
+                    var copied = 0L
+                    while (true) {
+                        val read = from.read(buffer)
+                        if (read < 0) break
+                        to.write(buffer, 0, read)
+                        copied += read
+                        progress(copied.toDouble() / total)
+                    }
+                }
+            }
         } catch (e: Exception) {
             target.delete()
             throw e

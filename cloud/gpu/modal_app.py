@@ -42,6 +42,18 @@ def piece_price(gpu):
     return GPU_PRICES.get(gpu, GPU_PRICES["L4"]) + PIECE_CPU * CPU_PRICE + PIECE_MEMORY_GIB * MEMORY_PRICE
 
 
+def gpu_type(name):
+    """The price list's name of the GPU a machine reports ("NVIDIA L40S, 620.70.06, 46068 MiB" ->
+    "L40S"), or None. Read from the machine because A4K_GPU and A4K_SMOOTH_GPU are only set where
+    the app is deployed, not in its containers. Modal's A10 reports itself as an A10G."""
+    import re
+
+    for gpu in sorted(GPU_PRICES, key=len, reverse=True):
+        if re.search(rf"\b{gpu}G?\b", name or ""):
+            return gpu
+    return None
+
+
 # Frame rate of smoother motion for jobs that do not say (the Worker's SMOOTH_FPS sends it): one
 # frame per refresh of a 60 Hz screen. Empty for twice the source rate.
 SMOOTH_FPS = os.environ.get("A4K_SMOOTH_FPS", "60")
@@ -116,7 +128,8 @@ def run_piece(task, gpu=GPU):
     frames_done.put(key, result["frames"])
     # The monthly limit counts GPU time at the price of an L4 machine: a second of a dearer one counts
     # for more (an L40S's for 2.26).
-    result["costSeconds"] = round(result["seconds"] * piece_price(gpu) / piece_price("L4"), 1)
+    ran_on = gpu_type(result.get("gpu")) or gpu
+    result["costSeconds"] = round(result["seconds"] * piece_price(ran_on) / piece_price("L4"), 1)
     copying = time.time()
     _copy(task["dst"], final)
     volume.commit()

@@ -53,6 +53,7 @@ rife_image = (
     .add_local_dir("shaders", "/root/shaders")
 )
 web_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]==0.115.6")
+bench_image = rife_image.add_local_python_source("gpubench")
 
 app = modal.App("yomira-a4k")
 secret = modal.Secret.from_name("yomira-a4k")
@@ -166,6 +167,107 @@ def probe() -> dict:
     import enhance
 
     return enhance.probe_machine()
+
+
+@app.function(image=bench_image, gpu=GPU, cpu=4.0, memory=8192, timeout=1800, scaledown_window=IDLE_S)
+def bench(variants: list, seconds: int) -> list:
+    import gpubench
+
+    return gpubench.run(variants, seconds)
+
+
+# Modal's prices per second (modal.com/pricing), for the benchmark's cost column.
+GPU_PRICES = {"T4": 0.000150, "L4": 0.000206, "A10": 0.000275, "L40S": 0.000553}
+CPU_PRICE = 0.0000131  # per physical core
+MEMORY_PRICE = 0.00000222  # per GiB
+BENCH_VARIANTS = [
+    {"name": "anime4k"},
+    {"name": "rife", "interpolate": True},
+    {"name": "rife-channels-last", "interpolate": True, "channelsLast": True},
+]
+
+
+@app.local_entrypoint()
+def benchmark(gpus: str = "L4,L40S", seconds: int = 30, out: str = "/tmp/a4k-bench"):
+    """`modal run modal_app.py::benchmark`: one piece of a test clip on each GPU type at once, then
+    how fast each was, what it would cost per episode, and how close the pictures are (PSNR against
+    the first GPU's)."""
+    import json
+    import shutil
+    import subprocess
+
+    names = [g.strip() for g in gpus.split(",") if g.strip()]
+    calls = {gpu: bench.with_options(gpu=gpu).spawn(BENCH_VARIANTS, seconds) for gpu in names}
+    os.makedirs(out, exist_ok=True)
+    report = {}
+    for gpu, call in calls.items():
+        try:
+            results = call.get()
+        except Exception as e:  # noqa: BLE001 - one GPU failing still reports the others
+            report[gpu] = {"error": repr(e)[:500]}
+            continue
+        for result in results:
+            video = result.pop("video", None)
+            if video:
+                result["file"] = os.path.join(out, f"{gpu}-{result['name']}.mkv")
+                with open(result["file"], "wb") as f:
+                    f.write(video)
+        report[gpu] = results
+
+    # An episode of 24 minutes in pieces of 2: the GPU time of one piece, times twelve.
+    for gpu, results in report.items():
+        if isinstance(results, dict):
+            continue
+        per_second = GPU_PRICES.get(gpu, 0) + 4 * CPU_PRICE + 8 * MEMORY_PRICE
+        for result in results:
+            if "seconds" in result:
+                episode_seconds = result["seconds"] / seconds * 24 * 60
+                result["gpuMinutesPerEpisode"] = round(episode_seconds / 60, 1)
+                result["dollarsPerEpisode"] = round(episode_seconds * per_second, 3)
+
+    if shutil.which("ffmpeg") and names:
+        reference = names[0]
+        for gpu, results in report.items():
+            if isinstance(results, dict):
+                continue
+            for result in results:
+                base = os.path.join(out, f"{reference}-{result['name'].replace('-channels-last', '')}.mkv")
+                if "file" not in result or not os.path.exists(base) or base == result["file"]:
+                    continue
+                result["psnrAgainst"] = os.path.basename(base)
+                result["psnr"] = psnr(base, result["file"], subprocess)
+    print("BENCHMARK " + json.dumps(report, indent=2))
+
+
+def psnr(a, b, subprocess):
+    """Average and lowest per-frame PSNR of b against a (dB; identical pictures: inf), and whether
+    both have the same number of frames."""
+    import math
+    import re
+
+    log = a + ".psnr.log"
+    done = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", a, "-i", b, "-lavfi",
+                           f"[0:v][1:v]psnr=stats_file={log}", "-f", "null", "-"], capture_output=True, text=True)
+    if done.returncode != 0:
+        return {"error": done.stderr[-300:]}
+    values = []
+    with open(log) as f:
+        for line in f:
+            found = re.search(r"psnr_avg:(\S+)", line)
+            if found:
+                values.append(float("inf") if found.group(1) == "inf" else float(found.group(1)))
+    os.remove(log)
+    count = lambda path: subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                                         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path],
+                                        capture_output=True, text=True).stdout.strip()
+    finite = [v for v in values if not math.isinf(v)]
+    return {
+        "frames": len(values),
+        "sameFrameCount": count(a) == count(b),
+        "average": round(sum(finite) / len(finite), 2) if finite else "inf",
+        "lowest": round(min(values), 2) if values else None,
+        "framesBelow40dB": sum(1 for v in values if v < 40),
+    }
 
 
 @app.function(image=web_image, secrets=[secret])

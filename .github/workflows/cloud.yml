@@ -16,6 +16,10 @@ name: Cloud enhancement
 # Target "gpu-only" deploys just the Modal app, for a Cloudflare side set up another way. It needs
 # only MODAL_TOKEN_ID, MODAL_TOKEN_SECRET and A4K_TRIGGER_TOKEN, and prints the trigger URL to set
 # as the Worker's GPU_TRIGGER_URL secret.
+#
+# Target "benchmark" deploys nothing: it runs one piece of a 30-second test clip on each GPU type
+# listed in "bench_gpus" at once (a few cents), with the production code, and prints how fast each
+# was, its cost per episode and how close its pictures are to the first GPU's.
 on:
   push:
     paths:
@@ -35,13 +39,17 @@ on:
       gpu:
         description: 'Modal GPU type'
         type: choice
-        options: [L4, T4, A10]
+        options: [L4, T4, A10, L40S]
         default: L4
       target:
         description: 'What to deploy'
         type: choice
-        options: [everything, gpu-only]
+        options: [everything, gpu-only, benchmark]
         default: everything
+      bench_gpus:
+        description: 'Benchmark: GPU types to compare, the first is the reference'
+        type: string
+        default: 'L4,L40S'
 
 permissions:
   contents: read
@@ -71,9 +79,30 @@ jobs:
           /tmp/venv/bin/pip install -q modal==1.7.0 runpod==1.7.9 requests==2.32.3
           /tmp/venv/bin/python -c "import enhance, modal_app, runpod_handler; print(enhance.target_size(1280, 720, 2160))"
 
+  benchmark:
+    name: Benchmark
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'benchmark' && inputs.provider == 'modal'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run one piece on each GPU type
+        working-directory: cloud/gpu
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          GPUS: ${{ inputs.bench_gpus }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q modal==1.7.0
+          /tmp/venv/bin/modal run modal_app.py::benchmark --gpus "$GPUS" --seconds 30
+
   deploy:
     name: Deploy
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.target != 'benchmark'
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 45

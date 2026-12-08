@@ -523,9 +523,14 @@ def encode_chunk(task, on_frames=None):
     made = count_frames(task["dst"])
     if expected and made != expected:
         raise JobError(f"piece {chunk['index']} has {made} frames, expected {expected}")
-    return {"index": chunk["index"], "frames": made, "seconds": round(time.time() - started, 1),
-            "encoder": "hevc_nvenc" if machine["nvenc"] else "libx265", "gpu": machine["gpu"],
-            "vulkan": machine["vulkan"]}
+    result = {"index": chunk["index"], "frames": made, "seconds": round(time.time() - started, 1),
+              "encoder": "hevc_nvenc" if machine["nvenc"] else "libx265", "gpu": machine["gpu"],
+              "vulkan": machine["vulkan"]}
+    if task.get("interpolate"):
+        import rife
+
+        result["rife"] = dict(rife.last_stats)
+    return result
 
 
 def run_chunks_here(tasks, progress):
@@ -538,13 +543,15 @@ def run_chunks_here(tasks, progress):
 
 
 class ChunkProgress:
-    """Adds up the frames done on every GPU and reports the whole episode's progress."""
+    """Adds up the frames done on every GPU and reports the whole episode's progress. Until the first
+    frames come (the GPUs are starting, or busy with an episode sent before), the stage is
+    "starting"; the speed, and so the time left, counts from the first frames."""
 
     def __init__(self, reporter, total_frames):
         self.reporter = reporter
         self.total = total_frames
         self.done = {}
-        self.started = time.time()
+        self.first_frames_at = None
         self.last_sent = 0.0
         self.lock = threading.Lock()
 
@@ -552,11 +559,16 @@ class ChunkProgress:
         with self.lock:
             self.done[index] = frames
             now = time.time()
+            frames_done = sum(self.done.values())
+            if frames_done and self.first_frames_at is None:
+                self.first_frames_at = now
             if now - self.last_sent < PROGRESS_EVERY_S:
                 return
             self.last_sent = now
-            frames_done = sum(self.done.values())
-        elapsed = now - self.started
+        if not frames_done:
+            self.reporter.send("progress", stage="starting", progress=0)
+            return
+        elapsed = now - self.first_frames_at
         fps = frames_done / elapsed if elapsed > 0 else 0
         progress = min(frames_done / self.total, 1.0) if self.total else 0
         eta = int((self.total - frames_done) / fps) if fps > 0 and self.total else None
@@ -755,6 +767,7 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
         if preset not in SHADERS:
             raise JobError(f"unknown preset {preset}")
 
+        timeline = {}
         reporter.send("progress", stage="downloading", progress=0)
         source = job["source"]
         src = os.path.join(shared, "source.mkv")
@@ -762,6 +775,7 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
             fetch_url_source(source, src)
         else:
             download(source["url"], src)
+        timeline["download"] = round(time.time() - started, 1)
         info = probe_video(src)
         log(f"source: {info} ({time.time() - started:.0f}s)")
 
@@ -781,35 +795,48 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
                   "preset": preset, "width": out_w, "height": out_h, "color": info["color"],
                   "interpolate": interpolate, "rate": info["rate"], "ratio": str(ratio)} for c in chunks]
 
-        reporter.send("progress", stage="processing", progress=0, width=out_w, height=out_h)
+        timeline["plan"] = round(time.time() - started - timeline["download"], 1)
+        reporter.send("progress", stage="starting", progress=0, width=out_w, height=out_h)
         processing = time.time()
         results = run_chunks(tasks, ChunkProgress(reporter, frames or info["frames"]))
         encoders = {r["encoder"] for r in results}
         if len(encoders) != 1:
             raise JobError(f"the pieces were encoded differently ({sorted(encoders)}); not joining them")
         log(f"pieces done in {time.time() - processing:.0f}s: {results}")
+        timeline["pieces"] = round(time.time() - processing, 1)
 
+        joining = time.time()
         dst = os.path.join(local, "output.mkv")
         assemble(src, info, chunks, [t["dst"] for t in tasks], dst, local)
-        check_result(info, dst, out_w, out_h, frames and output_frames(0, frames, ratio))
         size = os.path.getsize(dst)
+        timeline["join"] = round(time.time() - joining, 1)
 
         reporter.send("progress", stage="uploading", progress=1)
         uploading = time.time()
         output = job["output"]
         multipart = output.get("multipart")
-        if multipart:
-            completion = {"uploadId": multipart["uploadId"], "parts": upload_parts(multipart, dst)}
-        else:
-            if size > MAX_OUTPUT_BYTES:
-                raise JobError(f"the result is {size / 1e9:.1f} GB, more than one upload allows; lower maxHeight")
-            upload(output["url"], dst, output.get("contentType", "video/x-matroska"))
-            completion = None
+        if not multipart and size > MAX_OUTPUT_BYTES:
+            raise JobError(f"the result is {size / 1e9:.1f} GB, more than one upload allows; lower maxHeight")
+        # The result is checked and hashed while it uploads. The Worker only makes it the episode's
+        # result on "done", which is sent once the checks pass.
+        with ThreadPoolExecutor(2) as side:
+            checked = side.submit(check_result, info, dst, out_w, out_h, frames and output_frames(0, frames, ratio))
+            digest = side.submit(sha256_of, dst)
+            if multipart:
+                completion = {"uploadId": multipart["uploadId"], "parts": upload_parts(multipart, dst)}
+            else:
+                upload(output["url"], dst, output.get("contentType", "video/x-matroska"))
+                completion = None
+            checked.result()
+            sha256 = digest.result()
+        timeline["upload"] = round(time.time() - uploading, 1)
         log(f"uploaded {size / 1e9:.2f} GB in {time.time() - uploading:.0f}s")
         gpu_seconds = round(sum(r["seconds"] for r in results), 1)
-        reporter.send("done", size=size, width=out_w, height=out_h, sha256=sha256_of(dst), multipart=completion,
+        timeline["rife"] = rife_totals(results)
+        log(f"timeline: {timeline}")
+        reporter.send("done", size=size, width=out_w, height=out_h, sha256=sha256, multipart=completion,
                       seconds=gpu_seconds, wallSeconds=round(time.time() - started, 1), pieces=len(results),
-                      encoder=encoders.pop(), gpu=results[0]["gpu"], vulkan=results[0]["vulkan"])
+                      encoder=encoders.pop(), gpu=results[0]["gpu"], vulkan=results[0]["vulkan"], timeline=timeline)
         return {"ok": True, "size": size, "width": out_w, "height": out_h, "gpuSeconds": gpu_seconds}
     except JobError as e:
         log(f"failed: {e}")
@@ -823,6 +850,15 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
         reporter.close()
         shutil.rmtree(local, ignore_errors=True)
         shutil.rmtree(shared, ignore_errors=True)
+
+
+def rife_totals(results):
+    """RIFE's time split added up over the pieces, or None for a job without RIFE."""
+    stats = [r["rife"] for r in results if r.get("rife")]
+    if not stats:
+        return None
+    keys = ("seconds", "waitingForAnime4K", "rife", "waitingForEncoder")
+    return {key: round(sum(s.get(key, 0) for s in stats), 1) for key in keys}
 
 
 def process_video(cmd, on_frames):

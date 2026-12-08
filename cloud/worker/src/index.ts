@@ -415,6 +415,8 @@ async function gpuCallback(event: "progress" | "done" | "failed", request: Reque
           sha256: body.sha256,
           pieces: intOrNull(body.pieces),
           wallSeconds: numOrNull(body.wallSeconds),
+          // Seconds per stage (download, plan, pieces, join, upload) and RIFE's split, for tuning.
+          timeline: body.timeline && typeof body.timeline === "object" ? body.timeline : undefined,
         }),
       });
       if (job.source_type === "upload") ctx.waitUntil(r2(env).fetch(objectUrl(env, env.RAW_BUCKET, rawKey(job)), { method: "DELETE" }).then(() => {}));

@@ -23,6 +23,7 @@ import math
 import os
 import queue
 import threading
+import time
 from fractions import Fraction
 
 import torch
@@ -33,6 +34,9 @@ WEIGHTS = os.environ.get("A4K_RIFE_WEIGHTS", "/opt/rife/flownet.pkl")
 # Two frames this different are a scene cut: the middle frame repeats the first instead of
 # morphing one shot into the next. Mean absolute difference of small greyscale copies, 0-1.
 CUT_THRESHOLD = float(os.environ.get("A4K_RIFE_CUT", "0.18"))
+# Where the last piece's time went, in seconds: waiting for Anime4K's frames, making frames on the
+# GPU, waiting for the encoder to take them. Logged, and read by the benchmark.
+last_stats = {}
 
 _grids = {}
 
@@ -144,6 +148,11 @@ class Interpolator:
         state = torch.load(WEIGHTS, map_location="cpu", weights_only=True)
         self.net.load_state_dict({k.replace("module.", ""): v for k, v in state.items()}, strict=False)
         self.net = self.net.to(self.device).eval().to(self.dtype)
+        # Channels-last memory layout: the same arithmetic, laid out the way the tensor cores read it.
+        # Off unless asked for, until measured on the GPU in use.
+        self.channels_last = os.environ.get("A4K_RIFE_CHANNELS_LAST") == "1"
+        if self.channels_last:
+            self.net = self.net.to(memory_format=torch.channels_last)
         # The network works on sizes divisible by 128 at scale 1: pad, then crop back.
         self.pad_h = (height + 127) // 128 * 128
         self.pad_w = (width + 127) // 128 * 128
@@ -151,7 +160,8 @@ class Interpolator:
     def to_tensor(self, frame):
         t = torch.frombuffer(frame, dtype=torch.uint8).to(self.device, non_blocking=True)
         t = t.view(self.height, self.width, 3).permute(2, 0, 1).unsqueeze(0).to(self.dtype).div_(255)
-        return F.pad(t, (0, self.pad_w - self.width, 0, self.pad_h - self.height))
+        t = F.pad(t, (0, self.pad_w - self.width, 0, self.pad_h - self.height))
+        return t.contiguous(memory_format=torch.channels_last) if self.channels_last else t
 
     def to_bytes(self, frames):
         """RGB24 bytes of every frame of a batch."""
@@ -227,6 +237,19 @@ def interpolate_stream(reader, writer, width, height, count=None, ratio=2, start
     size = width * height * 3
     rife = Interpolator(width, height)
     frames = queue.Queue(maxsize=8)
+    began = time.perf_counter()
+    waited = {"in": 0.0, "out": 0.0}
+
+    def take():
+        since = time.perf_counter()
+        data = frames.get()
+        waited["in"] += time.perf_counter() - since
+        return data
+
+    def give(data):
+        since = time.perf_counter()
+        out.put(data)
+        waited["out"] += time.perf_counter() - since
 
     def read():
         while True:
@@ -257,8 +280,8 @@ def interpolate_stream(reader, writer, width, height, count=None, ratio=2, start
     def frame(data):
         return _Frame(data, rife.to_tensor(data)) if data is not None else None
 
-    first = frame(frames.get())
-    window = [first, frame(frames.get())] if first is not None else None
+    first = frame(take())
+    window = [first, frame(take())] if first is not None else None
     made = {}  # output frame -> bytes, for the frames of the current pair made in one batch
     k = math.ceil(start * ratio)
     while window is not None:
@@ -267,13 +290,13 @@ def interpolate_stream(reader, writer, width, height, count=None, ratio=2, start
         if count is not None and i >= count:
             break
         while index < i and window[1] is not None:
-            window = [window[1], frame(frames.get())]
+            window = [window[1], frame(take())]
             index += 1
         if index < i:
             break  # past the last frame of the stream
         t = position - i
         if t == 0 or window[1] is None:
-            out.put(window[0].data)
+            give(window[0].data)
         else:
             if k not in made:
                 # Every output frame that falls between these two source frames, in one batch.
@@ -281,11 +304,17 @@ def interpolate_stream(reader, writer, width, height, count=None, ratio=2, start
                 while math.floor(Fraction(ks[-1] + 1) / ratio - start) == i:
                     ks.append(ks[-1] + 1)
                 made = dict(zip(ks, rife.between_all(window[0], window[1], [Fraction(n) / ratio - start - i for n in ks])))
-            out.put(made.pop(k))
+            give(made.pop(k))
         written += 1
         k += 1
     out.put(None)
     writer_thread.join()
+    total = time.perf_counter() - began
+    last_stats.clear()
+    last_stats.update(frames=written, seconds=round(total, 1), waitingForAnime4K=round(waited["in"], 1),
+                      rife=round(total - waited["in"] - waited["out"], 1), waitingForEncoder=round(waited["out"], 1))
+    print(f"[a4k] rife: {written} frames in {total:.0f}s: waiting for Anime4K {waited['in']:.0f}s, "
+          f"making frames {last_stats['rife']:.0f}s, waiting for the encoder {waited['out']:.0f}s", flush=True)
     if errors:
         raise errors[0]
     return written

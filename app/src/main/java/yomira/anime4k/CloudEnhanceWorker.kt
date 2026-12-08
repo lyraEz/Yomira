@@ -342,9 +342,10 @@ enum class CloudStage { HASHING, UPLOADING, QUEUED, STARTING, WAITING_SERVER, PR
 
 /**
  * Runs jobs from [next] (given the ids already running, which it skips) with at most [atOnce] at a
- * time, each started in order and run by [run]. [finished] gets each result and says whether new
- * jobs may start; once it says no, the running ones finish and the queue ends. Returns true when it
- * said no.
+ * time, each started in order and run by [run]. A free place is filled when a job ends and every
+ * [recheckMs], so a job added while another runs (an episode whose download just finished) starts
+ * beside it instead of after it. [finished] gets each result and says whether new jobs may start;
+ * once it says no, the running ones finish and the queue ends. Returns true when it said no.
  */
 internal suspend fun <T, R> runAtOnce(
     atOnce: Int,
@@ -352,20 +353,30 @@ internal suspend fun <T, R> runAtOnce(
     id: (T) -> String,
     run: suspend (T) -> R,
     finished: (T, R) -> Boolean,
+    recheckMs: Long = 5_000L,
 ): Boolean = coroutineScope {
-    val ended = Channel<Pair<T, R>>(Channel.UNLIMITED)
+    // A job that ended, or null: time to look for jobs added since. Nothing ever cancels a receive,
+    // so no result is lost.
+    val events = Channel<Pair<T, R>?>(Channel.UNLIMITED)
+    val ticker = launch {
+        while (true) {
+            delay(recheckMs)
+            events.send(null)
+        }
+    }
     val busy = mutableSetOf<String>()
     var stopped = false
     while (true) {
         while (!stopped && busy.size < atOnce) {
             val job = next(busy.toSet()) ?: break
             busy += id(job)
-            launch { ended.send(job to run(job)) }
+            launch { events.send(job to run(job)) }
         }
         if (busy.isEmpty()) break
-        val (job, result) = ended.receive()
+        val (job, result) = events.receive() ?: continue
         busy -= id(job)
         if (!finished(job, result)) stopped = true
     }
+    ticker.cancel()
     stopped
 }

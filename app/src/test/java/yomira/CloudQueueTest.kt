@@ -1,6 +1,7 @@
 package yomira
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.currentTime
@@ -96,6 +97,56 @@ class CloudQueueTest {
         assertTrue(stopped)
         assertEquals(listOf("a", "b"), ran)
         assertEquals(listOf("c", "d"), queue.waiting)
+    }
+
+    @Test
+    fun `a job added while another runs starts beside it, not after it`() = runTest {
+        // The worker's case: an episode joins the queue when its download finishes, while the
+        // previous one is already on the server.
+        val waiting = mutableListOf("a")
+        val started = mutableMapOf<String, Long>()
+        launch {
+            delay(1_000)
+            waiting += "b"
+        }
+        val stopped = runAtOnce(
+            atOnce = 2,
+            next = { busy -> waiting.firstOrNull { it !in busy }?.also { waiting.remove(it) } },
+            id = { it },
+            run = { id ->
+                started[id] = currentTime
+                delay(60_000)
+            },
+            finished = { _, _ -> true },
+        )
+        assertFalse(stopped)
+        assertEquals(0L, started["a"])
+        // Seen at the next check, 5 s after the start, instead of when "a" ends at 60 s.
+        assertEquals(5_000L, started["b"])
+    }
+
+    @Test
+    fun `nothing new starts after a job goes offline, even at the next check`() = runTest {
+        val waiting = mutableListOf("a", "b")
+        val ran = mutableListOf<String>()
+        launch {
+            delay(20_000)
+            waiting += "c"
+        }
+        val stopped = runAtOnce(
+            atOnce = 2,
+            next = { busy -> waiting.firstOrNull { it !in busy }?.also { waiting.remove(it) } },
+            id = { it },
+            run = { id ->
+                delay(if (id == "a") 1_000L else 60_000L)
+                ran += id
+                id != "a"
+            },
+            finished = { _, online -> online },
+        )
+        assertTrue(stopped)
+        assertEquals(listOf("a", "b"), ran)
+        assertEquals(listOf("c"), waiting)
     }
 
     @Test

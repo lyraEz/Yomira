@@ -32,6 +32,16 @@ SHARED = "/shared"
 GPU_PRICES = {"T4": 0.000150, "L4": 0.000206, "A10": 0.000275, "L40S": 0.000553}
 CPU_PRICE = 0.0000131  # per physical core
 MEMORY_PRICE = 0.00000222  # per GiB
+# What every GPU machine gets besides its GPU.
+PIECE_CPU = 4.0
+PIECE_MEMORY_GIB = 8
+
+
+def piece_price(gpu):
+    """Dollars per second of a GPU machine: its GPU, CPU and memory."""
+    return GPU_PRICES.get(gpu, GPU_PRICES["L4"]) + PIECE_CPU * CPU_PRICE + PIECE_MEMORY_GIB * MEMORY_PRICE
+
+
 # Frame rate of smoother motion for jobs that do not say (the Worker's SMOOTH_FPS sends it): one
 # frame per refresh of a 60 Hz screen. Empty for twice the source rate.
 SMOOTH_FPS = os.environ.get("A4K_SMOOTH_FPS", "60")
@@ -70,7 +80,7 @@ volume = modal.Volume.from_name("yomira-a4k-work", create_if_missing=True, versi
 frames_done = modal.Dict.from_name("yomira-a4k-progress", create_if_missing=True)
 
 
-PIECE_OPTIONS = dict(gpu=GPU, cpu=4.0, memory=8192, timeout=3600, max_containers=MAX_GPUS, scaledown_window=IDLE_S,
+PIECE_OPTIONS = dict(gpu=GPU, cpu=PIECE_CPU, memory=PIECE_MEMORY_GIB * 1024, timeout=3600, max_containers=MAX_GPUS, scaledown_window=IDLE_S,
                      volumes={SHARED: volume}, retries=modal.Retries(max_retries=2, initial_delay=5.0))
 
 
@@ -104,8 +114,9 @@ def run_piece(task, gpu=GPU):
         # Wrong input or no usable GPU: trying again would fail the same way.
         return {"ok": False, "error": str(e)}
     frames_done.put(key, result["frames"])
-    # The monthly limit counts GPU time at the L4's price: a second of a dearer GPU counts for more.
-    result["costSeconds"] = round(result["seconds"] * GPU_PRICES.get(gpu, GPU_PRICES["L4"]) / GPU_PRICES["L4"], 1)
+    # The monthly limit counts GPU time at the price of an L4 machine: a second of a dearer one counts
+    # for more (an L40S's for 2.26).
+    result["costSeconds"] = round(result["seconds"] * piece_price(gpu) / piece_price("L4"), 1)
     copying = time.time()
     _copy(task["dst"], final)
     volume.commit()
@@ -245,7 +256,7 @@ def benchmark(gpus: str = "L4,L40S", seconds: int = 30, out: str = "/tmp/a4k-ben
     for gpu, results in report.items():
         if isinstance(results, dict):
             continue
-        per_second = GPU_PRICES.get(gpu, 0) + 4 * CPU_PRICE + 8 * MEMORY_PRICE
+        per_second = piece_price(gpu)
         for result in results:
             if "seconds" in result:
                 episode_seconds = result["seconds"] / seconds * 24 * 60

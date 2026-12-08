@@ -14,15 +14,15 @@ SHA-256 of the file ──POST /v1/jobs──▶ Worker ──D1: job exists? �
                      ◀── uploadUrl ─────┘
 PUT file ───────────────────────────▶ R2 yomira-raw
 POST /v1/jobs/{id}/uploaded ─▶ Worker ──trigger {presigned links}──▶ GET source from R2
-                                                                     split into up to 8 pieces
+                                                                     split into up to 10 pieces
                                                                      ffmpeg + libplacebo (Vulkan),
-GET /v1/jobs/{id} every 15 s ◀─ Worker ◀── progress callbacks ────── one GPU per piece, in parallel:
+GET /v1/jobs/{id} every 5 s ◀── Worker ◀── progress callbacks ────── one GPU per piece, in parallel:
                                                                      Anime4K A+A HQ, 2x, NVENC HEVC
                                                                      join, audio/subs copied
                                                                      PUT result in parts ─▶ R2 yomira-a4k
                                  Worker ◀── done ───────────────────┘
 GET result (resumable) ◀──────────────── R2 yomira-a4k (presigned link, no egress fees)
-saved as "<episode>.anime4k.mkv" next to the download
+into the episode folder, renamed "<episode>.anime4k.mkv" when complete
 ```
 
 ## What runs where
@@ -37,6 +37,21 @@ saved as "<episode>.anime4k.mkv" next to the download
 
 The Worker never handles video bytes: the phone and the GPU read and write R2 through presigned
 links, so Workers' request size limits do not apply. The GPU holds no Cloudflare credentials.
+
+**The phone's queue** runs two episodes at once, staggered: the next one is hashed and sent while the
+server works on the first, and a result downloads while the server works on the next. Only one
+episode sends at a time and only one downloads at a time, so each gets the whole connection and the
+first episode comes back as soon as before. The second waits on the server until the first one's
+GPUs are free ("Waiting for the previous episode to free the server"), then gets them already
+started. In a batch, each episode then takes about the server's own time, instead of that plus the
+sending and the download.
+
+**The result is downloaded straight into the episode folder**, four connections at once, as
+`<episode>.anime4k-<job>.part`: not a video, so neither the player nor the app takes it for the
+episode. When it is complete it is renamed to `<episode>.anime4k.mkv`, so a 2 GB result is never
+copied. The list of pieces written stays in the app's folder, so a stopped download continues; a part
+file found without that list starts over. Storage that cannot be written at any position or renamed
+gets the old way: download into the app's folder, then copy, with the progress shown.
 
 The job id is the first 32 hex characters of `sha256(preset:maxHeight:engine:sha256:<source sha256>)`.
 The same file, preset and size always map to the same job and the same R2 object.
@@ -93,18 +108,21 @@ for another one for a minute.
   upload, 8 parts at a time; the Worker opens the upload and signs the part links.
 - RunPod and local tests run the same pieces one after another on one GPU.
 
-### Smoother motion (optional, 2x frame rate)
+### Smoother motion (optional, 60 fps)
 
-The download dialog offers "Smoother motion (48 fps)" when the cloud is chosen. Off by default, and
+The download dialog offers "Smoother motion (60 fps)" when the cloud is chosen. Off by default, and
 the automatic download setting never turns it on. With it, each piece runs on `smooth_piece`, whose
 image adds PyTorch and the RIFE v4.25 weights (Practical-RIFE, MIT, pinned and checked by SHA-256):
 
 ```
-ffmpeg (Anime4K A+A HQ, RGB frames) → RIFE v4.25 (fp16, one new frame between each pair) → ffmpeg (NVENC, 2x rate)
+ffmpeg (Anime4K A+A HQ, RGB frames) → RIFE v4.25 (fp16, the frames in between) → ffmpeg (NVENC, 59.94 fps)
 ```
 
-- Every source frame is kept as is; RIFE only adds the frames in between, so the result has exactly
-  twice as many frames and the server checks that. Each piece also decodes the next piece's first
+- **Rate:** the Worker's `SMOOTH_FPS` (60) asks for one frame per refresh of a 60 Hz screen: 23.976
+  fps becomes 59.94 (5 frames for every 2), 29.97 becomes 59.94 (2x), 25 becomes 60 (12 for every 5).
+  Without it, twice the source rate.
+- The output frames that fall on a source frame are that frame as is; RIFE makes the ones in
+  between, so the result has exactly the expected number of frames and the server checks that. Each piece also decodes the next piece's first
   frame, so the frame across a seam is interpolated like any other.
 - **Scene cuts:** when two frames differ too much (`A4K_RIFE_CUT`, 0.18), the in-between frame
   repeats the first one instead of morphing one shot into the next.
@@ -112,12 +130,24 @@ ffmpeg (Anime4K A+A HQ, RGB frames) → RIFE v4.25 (fp16, one new frame between 
   worked out once, and the frames made between one pair (two of them at 60 fps) go through the
   network in one batch; cuDNN picks its fastest convolutions once per size. The frames are the same
   (at most 1 level in 255 on a few pixels, from rounding).
-- **Output:** capped at 1080p, since the extra frames double the encoding work and the file size.
-- **Measured on L4:** about 17 source frames per second per GPU, roughly 100 GPU-seconds per minute
-  of video, so ≈ $0.70 per 24-minute episode instead of ≈ $0.40, and about 4.6 GB per episode at
-  the same encoder settings.
+- **Output:** capped at 1080p, since the extra frames multiply the encoding work and the file size.
+- **GPU type:** these pieces run on an L40S (`smooth_gpu` in the deploy workflow,
+  `A4K_SMOOTH_GPU`), plain Anime4K stays on the L4. RIFE is limited by the GPU's arithmetic: on an L4,
+  95% of a piece's time is the network itself, and the CPU, Anime4K and NVENC keep up. Measured on
+  15 seconds of a 1080p episode (a sword fight) at 60 fps: L4 8.9 source frames per second, L40S
+  21.6, 2.4 times faster. For a 24-minute episode that is about 65 GPU-minutes and ≈ $1.07 on L4
+  machines, or 27 GPU-minutes and ≈ $1.00 on L40S machines, and each piece of 2.4 minutes takes
+  about 2.7 minutes instead of 6.5. Plain Anime4K gains less from an L40S (11 s instead of 18 s for
+  30 seconds) and costs more, so it stays on the L4.
+- **Same picture on either GPU**, checked without encoding loss on that clip: the source's own
+  frames (Anime4K) are identical, bit for bit, on the L4 and the L40S. The frames RIFE makes differ
+  by a level or two on a few pixels (71.8 dB on average, 57.6 dB at worst, one frame with 9 pixels
+  off by more than 24 levels), less than two runs on the same L4 differ from each other (70.7 dB,
+  51.6 dB at worst, 35 such frames): cuDNN picks its convolutions afresh in every run. To check
+  again: the deploy workflow's *benchmark* target with `bench_source`.
 - Interpolation invents frames: fast or complex motion can show warping. It is a separate cached
-  result (`AA_HQ+RIFE2X`), so the plain version of the same episode stays as it was.
+  result (`AA_HQ+RIFE60`, or `AA_HQ+RIFE2X` at twice the rate), so the plain version of the same
+  episode stays as it was.
 
 ## Setting it up from a phone
 
@@ -161,7 +191,9 @@ Cloudflare and Modal dashboards.
    processing queue shows each step: preparing, sending, waiting in line, on the server (% and time
    left), downloading.
 3. **Time.** `GET /v1/jobs/<id>` reports `fps` while it runs. In D1 (`yomira-a4k` → Console):
-   `SELECT title, gpu_seconds, out_size, gpu_info FROM jobs;`.
+   `SELECT title, gpu_seconds, out_size, gpu_info FROM jobs;`. `gpu_info.timeline` has the seconds
+   of each stage (download, plan, pieces, join, upload) and, with smoother motion, where RIFE's time
+   went: waiting for Anime4K's frames, making frames, waiting for the encoder.
 4. **Before and after.** Both files sit in the episode folder (`<name>.mkv` and
    `<name>.anime4k.mkv`, unless "Keep the original" is off). Pause both on the same frame. For a
    pixel comparison on a computer: `ffmpeg -i a.mkv -i b.mkv -lavfi "[0]scale=2560:1440[x];[x][1]ssim" -f null -`.
@@ -226,10 +258,12 @@ does not depend on the picture, but their file size will differ.
   $0.75–1.80 per month (10 GB are free). Downloads cost nothing: R2 has no egress fees.
 - **Uploads:** deleted after 3 days.
 - **Workers and D1:** within the Workers paid plan you already have.
+- **Smoother motion** (60 fps, on L40S): ≈ $1.00 per 24-minute episode, about four times a plain
+  one, and its result is about twice the size.
 - **Budget:** `MAX_ACTIVE` (2) caps how many episodes run at once, and `MONTHLY_GPU_HOURS` (20)
-  stops new jobs for the month. It counts the time the pieces ran, not the time lost to preemption
-  or container starts, so it is set below the $30 of credit. Set Modal's own spend limit as well:
-  that is the only hard stop.
+  stops new jobs for the month. It counts the time the pieces ran, at the price of an L4 machine (a
+  second on an L40S counts as 2.26), not the time lost to preemption or container starts, so it is
+  set below the $30 of credit. Set Modal's own spend limit as well: that is the only hard stop.
 
 ## Limits and risks
 

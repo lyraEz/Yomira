@@ -208,7 +208,10 @@ class CloudApiTest {
         var opened = 0
         CloudApi(base, key).download(
             "$base/result.mkv",
-            { opened++; yomira.anime4k.ResultFile.of(target) },
+            {
+                opened++
+                yomira.anime4k.ResultFile.of(target)
+            },
             list,
             content.size.toLong(),
             {},

@@ -329,6 +329,7 @@ class CloudEnhanceWorker(context: Context, params: WorkerParameters) : Coroutine
     companion object {
         private const val JOBS_AT_ONCE = 2
         private val SERVER_STAGES = setOf(CloudStage.STARTING.name, CloudStage.PROCESSING.name)
+
         // Small requests: the download starts within seconds of the result being ready.
         private const val POLL_MS = 5_000L
         private const val UI_UPDATE_MS = 1_500L

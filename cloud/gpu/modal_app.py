@@ -267,19 +267,19 @@ def benchmark(gpus: str = "L4,L40S", seconds: int = 30, out: str = "/tmp/a4k-ben
 
 
 @app.local_entrypoint()
-def verify(source_key: str, start: float = 600, seconds: int = 15, gpus: str = "L4,L40S", max_height: int = 1080,
+def verify(source: str, start: float = 600, seconds: int = 15, gpus: str = "L4,L40S", max_height: int = 1080,
            out: str = "/tmp/a4k-verify"):
-    """`modal run modal_app.py::verify --source-key <upload in yomira-raw>`: smoother motion on
-    `seconds` of a real episode, from `start`, on each GPU type, kept without encoding loss, then
-    compared frame by frame: the first GPU twice (how much two runs on the same type differ) and
-    each other type against its first run. Needs CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and
-    R2_SECRET_ACCESS_KEY to read the upload. Writes the report and close-ups of the frames that
-    differ most to `out`."""
+    """`modal run modal_app.py::verify --source <upload in yomira-raw, or a link to a video>`:
+    smoother motion on `seconds` of a real episode, from `start`, on each GPU type, kept without
+    encoding loss, then compared frame by frame: the first GPU twice (how much two runs on the same
+    type differ) and each other type against its first run. An upload's name needs
+    CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY to read it. Writes the report
+    and close-ups of the frames that differ most to `out`."""
     import json
 
     names = [g.strip() for g in gpus.split(",") if g.strip()]
     reference = names[0]
-    url = _presign("yomira-raw", source_key)
+    url = source if source.startswith("https://") else _presign("yomira-raw", source)
     folder = f"{SHARED}/bench-{int(time.time())}"
     runs = {f"{reference}-1": reference, f"{reference}-2": reference, **{f"{g}-1": g for g in names[1:]}}
     variants = [{"name": "rife", "interpolate": True, "lossless": True}]

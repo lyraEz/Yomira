@@ -20,9 +20,10 @@ name: Cloud enhancement
 # Target "benchmark" deploys nothing: it runs one piece of a 30-second test clip on each GPU type
 # listed in "bench_gpus" at once (a few cents), with the production code, and prints how fast each
 # was, its cost per episode and how close its pictures are to the first GPU's. With "bench_source"
-# (an upload still in yomira-raw, named <sha256>.<ext>) it instead runs smoother motion on 15 seconds
-# of that episode without encoding loss, on the first GPU twice and on the others once, and compares
-# the frames; the report and close-ups of the frames that differ most are kept as the run's artifact.
+# (an upload still in yomira-raw, named <sha256>.<ext>, which needs the R2 secrets, or a link to a
+# video) it instead runs smoother motion on 15 seconds of it without encoding loss, on the first GPU
+# twice and on the others once, and compares the frames; the report and close-ups of the frames
+# that differ most are kept as the run's artifact.
 on:
   push:
     paths:
@@ -59,7 +60,7 @@ on:
         type: string
         default: 'L4,L40S'
       bench_source:
-        description: 'Benchmark: an upload in yomira-raw to compare the pictures on (empty: test clip)'
+        description: 'Benchmark: an upload in yomira-raw, or a link, to compare the pictures on (empty: test clip)'
         type: string
         default: ''
       bench_start:
@@ -132,7 +133,7 @@ jobs:
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q modal==1.7.0 boto3==1.35.99
-          /tmp/venv/bin/modal run modal_app.py::verify --source-key "$SOURCE" --start "$START" --gpus "$GPUS" --out /tmp/a4k-verify
+          /tmp/venv/bin/modal run modal_app.py::verify --source "$SOURCE" --start "$START" --gpus "$GPUS" --out /tmp/a4k-verify
 
       - name: Keep the report and close-ups
         if: inputs.bench_source != '' && always()

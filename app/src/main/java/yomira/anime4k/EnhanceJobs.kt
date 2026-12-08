@@ -14,6 +14,7 @@ import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import java.io.File
 import java.util.UUID
+import kotlin.concurrent.thread
 
 /**
  * The Anime4K job list of Enhanced Downloads: one queue, one worker, one engine. Saved to
@@ -141,11 +142,19 @@ object EnhanceJobs {
             save(context)
         }
         workDir(context, job).deleteRecursively()
+        // A cloud job stopped mid-download leaves its part file in the episode folder; the storage
+        // framework is slow, so it goes away off the caller's thread.
+        if (job.cloud && job.state != JobState.DONE) {
+            thread(name = "a4k-remove-part") {
+                runCatching { EnhancedDownloads.removePart(context, job) }
+                    .onFailure { logcat(LogPriority.WARN, it) { "Anime4K: could not remove the part file of ${job.id}" } }
+            }
+        }
     }
 
     /** The next job to run: the oldest waiting one, of this phone's queue or of the cloud's. */
-    fun next(cloud: Boolean = false): EnhanceJob? = _jobs.value
-        .filter { (it.state == JobState.QUEUED || it.state == JobState.WAITING) && it.cloud == cloud }
+    fun next(cloud: Boolean = false, except: Set<String> = emptySet()): EnhanceJob? = _jobs.value
+        .filter { (it.state == JobState.QUEUED || it.state == JobState.WAITING) && it.cloud == cloud && it.id !in except }
         .minByOrNull { it.createdAt }
 
     fun newId(): String = UUID.randomUUID().toString()

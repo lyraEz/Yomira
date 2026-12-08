@@ -194,6 +194,49 @@ class CloudApiTest {
     }
 
     @Test
+    fun `download into another file continues from the list of pieces kept elsewhere`(@TempDir dir: File) {
+        val content = ByteArray(450_000) { (it % 229).toByte() }
+        serveRanges(content)
+        val target = File(dir, "episode.anime4k-12345678.part").apply {
+            writeBytes(ByteArray(content.size))
+            java.io.RandomAccessFile(this, "rw").use {
+                it.seek(200_000)
+                it.write(content, 200_000, 100_000)
+            }
+        }
+        val list = File(dir.resolve("work").apply { mkdirs() }, "part.pieces").apply { writeText("2\n") }
+        var opened = 0
+        CloudApi(base, key).download(
+            "$base/result.mkv",
+            { opened++; yomira.anime4k.ResultFile.of(target) },
+            list,
+            content.size.toLong(),
+            {},
+            { false },
+            100_000,
+            2,
+        )
+        assertArrayEquals(content, target.readBytes())
+        assertEquals(1, opened)
+        assertEquals(4, ranges().size)
+        assertFalse(ranges().any { it.contains("bytes=200000-") })
+        assertFalse(list.exists())
+        assertFalse(File(target.path + ".pieces").exists())
+    }
+
+    @Test
+    fun `download into another file starts over when the server ignores ranges`(@TempDir dir: File) {
+        val content = ByteArray(450_000) { (it % 227).toByte() }
+        serveRanges(content, honourRanges = false)
+        // Garbage from before: the one-connection download must not keep any of it.
+        val target = File(dir, "episode.anime4k-12345678.part").apply { writeBytes(ByteArray(600_000) { 7 }) }
+        val list = File(dir, "part.pieces")
+        CloudApi(base, key).download("$base/result.mkv", { yomira.anime4k.ResultFile.of(target) }, list, content.size.toLong(), {}, { false }, 100_000, 2)
+        assertArrayEquals(content, target.readBytes())
+        assertFalse(list.exists())
+    }
+
+    @Test
     fun `cloud jobs use the A+A HQ preset and never collide with phone jobs`() {
         assertEquals("AA_HQ", EnhancedDownloads.CLOUD_PRESET.id)
         val phone = EnhanceJob.cacheKey(1, "/ep/1", "AA_HQ", "1440", "hevc", "high")

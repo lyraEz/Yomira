@@ -18,10 +18,12 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import tachiyomi.core.common.util.system.logcat
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -160,23 +162,43 @@ class CloudApi(baseUrl: String, key: String) {
         stopped: () -> Boolean,
         pieceBytes: Long = PIECE_BYTES,
         connections: Int = CONNECTIONS,
+    ) = download(url, { ResultFile.of(target) }, File(target.path + ".pieces"), total, progress, stopped, pieceBytes, connections)
+
+    /**
+     * The same into a file that [open] opens for writing at any position, such as one in the
+     * download folder. [list] is the side file of the pieces written, kept where the app keeps its
+     * own files.
+     */
+    fun download(
+        url: String,
+        open: () -> ResultFile,
+        list: File,
+        total: Long?,
+        progress: (Long) -> Unit,
+        stopped: () -> Boolean,
+        pieceBytes: Long = PIECE_BYTES,
+        connections: Int = CONNECTIONS,
     ) {
-        if (total == null || total <= pieceBytes) return downloadStream(url, target, total, progress, stopped)
+        if (total == null || total <= pieceBytes) return open().use { downloadStream(url, it, total, progress, stopped) }
         try {
-            downloadPieces(url, target, total, progress, stopped, pieceBytes, connections)
+            open().use { downloadPieces(url, it, list, total, progress, stopped, pieceBytes, connections) }
         } catch (e: RangesIgnored) {
             logcat(LogPriority.WARN) { "Cloud Anime4K: ${e.message}, downloading over one connection" }
-            piecesFile(target).delete()
-            target.delete()
-            downloadStream(url, target, total, progress, stopped)
+            // Nothing is kept. The list is emptied first, so stopping anywhere here starts over
+            // instead of taking a full-size file for a complete one.
+            list.writeText("")
+            open().use {
+                it.setLength(0)
+                list.delete()
+                downloadStream(url, it, total, progress, stopped)
+            }
         }
     }
 
-    private fun piecesFile(target: File) = File(target.path + ".pieces")
-
     private fun downloadPieces(
         url: String,
-        target: File,
+        file: ResultFile,
+        listFile: File,
         total: Long,
         progress: (Long) -> Unit,
         stopped: () -> Boolean,
@@ -185,7 +207,7 @@ class CloudApi(baseUrl: String, key: String) {
     ) {
         val count = ((total + pieceBytes - 1) / pieceBytes).toInt()
         fun size(index: Int) = minOf(total, (index + 1) * pieceBytes) - index * pieceBytes
-        val listFile = piecesFile(target)
+        val channel = file.channel
         val done = mutableSetOf<Int>()
         if (listFile.exists()) {
             listFile.readLines().mapNotNullTo(done) { line -> line.trim().toIntOrNull()?.takeIf { it in 0 until count } }
@@ -193,8 +215,13 @@ class CloudApi(baseUrl: String, key: String) {
             // No list: either nothing yet, or a file from a one-connection download, whose first
             // bytes are in order. The list is written before the file is extended to its full size,
             // so a full-size file without a list is always complete.
-            val have = target.length()
+            var have = channel.size()
             if (have == total) return
+            if (have > total) {
+                // Not from this download (a result is never longer than its size): start over.
+                file.setLength(0)
+                have = 0
+            }
             (0 until count).filterTo(done) { (it + 1) * pieceBytes <= have }
             listFile.writeText(done.joinToString("") { "$it\n" })
         }
@@ -205,86 +232,103 @@ class CloudApi(baseUrl: String, key: String) {
         fun fail(e: Throwable) {
             if (failure.compareAndSet(null, e)) calls.forEach { it.cancel() }
         }
-        RandomAccessFile(target, "rw").use { file ->
-            if (file.length() != total) file.setLength(total)
-            val channel = file.channel
-            val workers = List(minOf(connections, left.size)) { n ->
-                thread(name = "cloud-download-$n") {
-                    try {
-                        while (failure.get() == null) {
-                            val index = left.poll() ?: break
-                            val start = index * pieceBytes
-                            val end = start + size(index) - 1
-                            val call = pieceClient.newCall(Request.Builder().url(url).header("Range", "bytes=$start-$end").build())
-                            calls += call
-                            if (failure.get() != null) call.cancel()
-                            call.execute().use { response ->
-                                if (!response.isSuccessful) throw CloudHttpError(response.code, "download refused")
-                                if (response.code != 206) throw RangesIgnored()
-                                var position = start
-                                val buffer = ByteArray(256 * 1024)
-                                response.body.byteStream().use { input ->
-                                    while (position <= end) {
-                                        val read = input.read(buffer, 0, minOf(buffer.size.toLong(), end + 1 - position).toInt())
-                                        if (read < 0) break
-                                        val chunk = ByteBuffer.wrap(buffer, 0, read)
-                                        while (chunk.hasRemaining()) position += channel.write(chunk, position)
-                                        bytes.addAndGet(read.toLong())
-                                    }
+        if (channel.size() != total) file.setLength(total)
+        val workers = List(minOf(connections, left.size)) { n ->
+            thread(name = "cloud-download-$n") {
+                try {
+                    while (failure.get() == null) {
+                        val index = left.poll() ?: break
+                        val start = index * pieceBytes
+                        val end = start + size(index) - 1
+                        val call = pieceClient.newCall(Request.Builder().url(url).header("Range", "bytes=$start-$end").build())
+                        calls += call
+                        if (failure.get() != null) call.cancel()
+                        call.execute().use { response ->
+                            if (!response.isSuccessful) throw CloudHttpError(response.code, "download refused")
+                            if (response.code != 206) throw RangesIgnored()
+                            var position = start
+                            val buffer = ByteArray(256 * 1024)
+                            response.body.byteStream().use { input ->
+                                while (position <= end) {
+                                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), end + 1 - position).toInt())
+                                    if (read < 0) break
+                                    val chunk = ByteBuffer.wrap(buffer, 0, read)
+                                    while (chunk.hasRemaining()) position += channel.write(chunk, position)
+                                    bytes.addAndGet(read.toLong())
                                 }
-                                if (position != end + 1) throw IOException("piece $index of the result is incomplete")
                             }
-                            calls -= call
-                            synchronized(listFile) { listFile.appendText("$index\n") }
+                            if (position != end + 1) throw IOException("piece $index of the result is incomplete")
                         }
-                    } catch (e: Throwable) {
-                        fail(e)
+                        calls -= call
+                        synchronized(listFile) { listFile.appendText("$index\n") }
                     }
+                } catch (e: Throwable) {
+                    fail(e)
                 }
             }
-            while (workers.any { it.isAlive }) {
-                workers.first { it.isAlive }.join(500)
-                progress(bytes.get())
-                if (stopped()) fail(TransferStopped())
-            }
+        }
+        while (workers.any { it.isAlive }) {
+            workers.first { it.isAlive }.join(500)
+            progress(bytes.get())
+            if (stopped()) fail(TransferStopped())
         }
         failure.get()?.let { throw it }
-        if (target.length() != total) throw IOException("download incomplete: ${target.length()} of $total bytes")
+        val have = channel.size()
+        if (have != total) throw IOException("download incomplete: $have of $total bytes")
         listFile.delete()
         progress(total)
     }
 
     private class RangesIgnored : IOException("the server ignored the range request")
 
-    private fun downloadStream(url: String, target: File, total: Long?, progress: (Long) -> Unit, stopped: () -> Boolean) {
-        val have = target.length()
+    private fun downloadStream(url: String, file: ResultFile, total: Long?, progress: (Long) -> Unit, stopped: () -> Boolean) {
+        val channel = file.channel
+        val have = channel.size()
         if (total != null && have == total) return
         val request = Request.Builder().url(url).apply { if (have > 0) header("Range", "bytes=$have-") }.build()
         client.newCall(request).execute().use { response ->
             val append = response.code == 206
             if (!response.isSuccessful) throw CloudHttpError(response.code, "download refused")
-            RandomAccessFile(target, "rw").use { out ->
-                var written = if (append) have else 0L
-                out.setLength(written)
-                out.seek(written)
-                val buffer = ByteArray(256 * 1024)
-                response.body.byteStream().use { input ->
-                    while (true) {
-                        if (stopped()) throw TransferStopped()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                        written += read
-                        progress(written)
-                    }
+            var written = if (append) have else 0L
+            file.setLength(written)
+            val buffer = ByteArray(256 * 1024)
+            response.body.byteStream().use { input ->
+                while (true) {
+                    if (stopped()) throw TransferStopped()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    val chunk = ByteBuffer.wrap(buffer, 0, read)
+                    while (chunk.hasRemaining()) written += channel.write(chunk, written)
+                    progress(written)
                 }
             }
         }
-        if (total != null && target.length() != total) throw IOException("download incomplete: ${target.length()} of $total bytes")
+        val size = channel.size()
+        if (total != null && size != total) throw IOException("download incomplete: $size of $total bytes")
     }
 
     companion object {
         const val PIECE_BYTES = 16L shl 20
         const val CONNECTIONS = 4
+    }
+}
+
+/**
+ * A file the result is written into at any position: one of the app's own, or one in the download
+ * folder opened through the storage framework.
+ */
+interface ResultFile : Closeable {
+    val channel: FileChannel
+
+    /** Grows (with zeros) or shrinks the file to [length] bytes. */
+    fun setLength(length: Long)
+
+    companion object {
+        fun of(file: File): ResultFile = object : ResultFile {
+            private val raf = RandomAccessFile(file, "rw")
+            override val channel: FileChannel get() = raf.channel
+            override fun setLength(length: Long) = raf.setLength(length)
+            override fun close() = raf.close()
+        }
     }
 }

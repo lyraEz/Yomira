@@ -831,7 +831,10 @@ def run_job(job, run_chunks=run_chunks_here, shared_dir=None, max_chunks=None):
             sha256 = digest.result()
         timeline["upload"] = round(time.time() - uploading, 1)
         log(f"uploaded {size / 1e9:.2f} GB in {time.time() - uploading:.0f}s")
-        gpu_seconds = round(sum(r["seconds"] for r in results), 1)
+        # What the Worker counts against the monthly limit: GPU time at the reference GPU's price
+        # when the platform weighs it (Modal: costSeconds), the plain time otherwise.
+        gpu_seconds = round(sum(r.get("costSeconds", r["seconds"]) for r in results), 1)
+        timeline["gpuSeconds"] = round(sum(r["seconds"] for r in results), 1)
         timeline["rife"] = rife_totals(results)
         log(f"timeline: {timeline}")
         reporter.send("done", size=size, width=out_w, height=out_h, sha256=sha256, multipart=completion,

@@ -20,11 +20,18 @@ import time
 import modal
 
 GPU = os.environ.get("A4K_GPU", "L4")
+# Smoother motion's pieces may run on another GPU type than plain Anime4K: RIFE gains more from a
+# bigger GPU. The same type when not set.
+SMOOTH_GPU = os.environ.get("A4K_SMOOTH_GPU") or GPU
 # The Starter plan runs at most 10 GPUs at once.
 MAX_GPUS = int(os.environ.get("A4K_MAX_GPUS", "10"))
 # Seconds a container stays up with nothing to do, billed: every piece is one call, so none comes next.
 IDLE_S = 2
 SHARED = "/shared"
+# Modal's prices per second (modal.com/pricing): the monthly limit's weights and the benchmark's costs.
+GPU_PRICES = {"T4": 0.000150, "L4": 0.000206, "A10": 0.000275, "L40S": 0.000553}
+CPU_PRICE = 0.0000131  # per physical core
+MEMORY_PRICE = 0.00000222  # per GiB
 # Frame rate of smoother motion for jobs that do not say (the Worker's SMOOTH_FPS sends it): one
 # frame per refresh of a 60 Hz screen. Empty for twice the source rate.
 SMOOTH_FPS = os.environ.get("A4K_SMOOTH_FPS", "60")
@@ -69,15 +76,15 @@ PIECE_OPTIONS = dict(gpu=GPU, cpu=4.0, memory=8192, timeout=3600, max_containers
 
 @app.function(image=gpu_image, **PIECE_OPTIONS)
 def piece(task: dict) -> dict:
-    return run_piece(task)
+    return run_piece(task, GPU)
 
 
-@app.function(image=rife_image, **PIECE_OPTIONS)
+@app.function(image=rife_image, **{**PIECE_OPTIONS, "gpu": SMOOTH_GPU})
 def smooth_piece(task: dict) -> dict:
-    return run_piece(task)
+    return run_piece(task, SMOOTH_GPU)
 
 
-def run_piece(task):
+def run_piece(task, gpu=GPU):
     import enhance
 
     volume.reload()
@@ -97,6 +104,8 @@ def run_piece(task):
         # Wrong input or no usable GPU: trying again would fail the same way.
         return {"ok": False, "error": str(e)}
     frames_done.put(key, result["frames"])
+    # The monthly limit counts GPU time at the L4's price: a second of a dearer GPU counts for more.
+    result["costSeconds"] = round(result["seconds"] * GPU_PRICES.get(gpu, GPU_PRICES["L4"]) / GPU_PRICES["L4"], 1)
     copying = time.time()
     _copy(task["dst"], final)
     volume.commit()
@@ -169,17 +178,35 @@ def probe() -> dict:
     return enhance.probe_machine()
 
 
-@app.function(image=bench_image, gpu=GPU, cpu=4.0, memory=8192, timeout=1800, scaledown_window=IDLE_S)
-def bench(variants: list, seconds: int) -> list:
+@app.function(image=bench_image, gpu=GPU, cpu=4.0, memory=8192, timeout=1800, scaledown_window=IDLE_S,
+              volumes={SHARED: volume})
+def bench(variants: list, seconds: int, source: str = "", start: float = 0, max_height: int = 1080,
+          keep: str = "") -> list:
     import gpubench
 
-    return gpubench.run(variants, seconds)
+    try:
+        return gpubench.run(variants, seconds, source or None, start, max_height, keep or None)
+    finally:
+        if keep:
+            volume.commit()
 
 
-# Modal's prices per second (modal.com/pricing), for the benchmark's cost column.
-GPU_PRICES = {"T4": 0.000150, "L4": 0.000206, "A10": 0.000275, "L40S": 0.000553}
-CPU_PRICE = 0.0000131  # per physical core
-MEMORY_PRICE = 0.00000222  # per GiB
+@app.function(image=bench_image, cpu=4.0, memory=8192, timeout=1800, scaledown_window=IDLE_S,
+              volumes={SHARED: volume})
+def bench_compare(folder: str, pairs: list, ratio: str) -> list:
+    """Compares the pairs of results `verify` left in `folder`, then removes the folder."""
+    import shutil
+
+    import gpubench
+
+    volume.reload()
+    try:
+        return [gpubench.compare(a, b, ratio) for a, b in pairs]
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        volume.commit()
+
+
 BENCH_VARIANTS = [
     {"name": "anime4k"},
     {"name": "rife", "interpolate": True},
@@ -237,6 +264,66 @@ def benchmark(gpus: str = "L4,L40S", seconds: int = 30, out: str = "/tmp/a4k-ben
                 result["psnrAgainst"] = os.path.basename(base)
                 result["psnr"] = psnr(base, result["file"], subprocess)
     print("BENCHMARK " + json.dumps(report, indent=2))
+
+
+@app.local_entrypoint()
+def verify(source_key: str, start: float = 600, seconds: int = 15, gpus: str = "L4,L40S", max_height: int = 1080,
+           out: str = "/tmp/a4k-verify"):
+    """`modal run modal_app.py::verify --source-key <upload in yomira-raw>`: smoother motion on
+    `seconds` of a real episode, from `start`, on each GPU type, kept without encoding loss, then
+    compared frame by frame: the first GPU twice (how much two runs on the same type differ) and
+    each other type against its first run. Needs CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and
+    R2_SECRET_ACCESS_KEY to read the upload. Writes the report and close-ups of the frames that
+    differ most to `out`."""
+    import json
+
+    names = [g.strip() for g in gpus.split(",") if g.strip()]
+    reference = names[0]
+    url = _presign("yomira-raw", source_key)
+    folder = f"{SHARED}/bench-{int(time.time())}"
+    runs = {f"{reference}-1": reference, f"{reference}-2": reference, **{f"{g}-1": g for g in names[1:]}}
+    variants = [{"name": "rife", "interpolate": True, "lossless": True}]
+    calls = {label: bench.with_options(gpu=gpu).spawn(variants, seconds, url, start, max_height, f"{folder}/{label}")
+             for label, gpu in runs.items()}
+    report = {"runs": {}, "comparisons": []}
+    for label, call in calls.items():
+        try:
+            report["runs"][label] = call.get()[0]
+        except Exception as e:  # noqa: BLE001 - one GPU failing still compares the others
+            report["runs"][label] = {"error": repr(e)[:500]}
+    done = {label: r for label, r in report["runs"].items() if "file" in r}
+    clips = {r["clip"] for r in done.values()}
+    first = f"{reference}-1"
+    pairs = [(done[first]["file"], done[label]["file"]) for label in done if label != first] if first in done else []
+    if len(clips) > 1:
+        report["error"] = "the machines did not cut the same clip; nothing to compare"
+        pairs = []
+    ratio = next(iter(done.values()))["ratio"] if done else "1"
+    report["comparisons"] = bench_compare.remote(folder, pairs, ratio)
+    os.makedirs(out, exist_ok=True)
+    for comparison in report["comparisons"]:
+        for key, closeup in comparison["closeups"].items():
+            path = os.path.join(out, f"{comparison['a']}-vs-{comparison['b']}-{key}.png")
+            with open(path, "wb") as f:
+                f.write(closeup.pop("png"))
+            closeup["file"] = os.path.basename(path)
+    text = json.dumps(report, indent=2)
+    with open(os.path.join(out, "report.json"), "w") as f:
+        f.write(text)
+    print("VERIFY " + text)
+
+
+def _presign(bucket, key, seconds=3600):
+    """A read-only URL to one R2 object, valid for an hour."""
+    import boto3
+    from botocore.config import Config
+
+    client = boto3.client(
+        "s3", endpoint_url=f"https://{os.environ['CLOUDFLARE_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+        region_name="auto", config=Config(signature_version="s3v4"),
+    )
+    return client.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=seconds)
 
 
 def psnr(a, b, subprocess):

@@ -19,7 +19,10 @@ name: Cloud enhancement
 #
 # Target "benchmark" deploys nothing: it runs one piece of a 30-second test clip on each GPU type
 # listed in "bench_gpus" at once (a few cents), with the production code, and prints how fast each
-# was, its cost per episode and how close its pictures are to the first GPU's.
+# was, its cost per episode and how close its pictures are to the first GPU's. With "bench_source"
+# (an upload still in yomira-raw, named <sha256>.<ext>) it instead runs smoother motion on 15 seconds
+# of that episode without encoding loss, on the first GPU twice and on the others once, and compares
+# the frames; the report and close-ups of the frames that differ most are kept as the run's artifact.
 on:
   push:
     paths:
@@ -41,6 +44,11 @@ on:
         type: choice
         options: [L4, T4, A10, L40S]
         default: L4
+      smooth_gpu:
+        description: 'Modal GPU type for smoother motion (RIFE) pieces'
+        type: choice
+        options: [same, L4, A10, L40S]
+        default: same
       target:
         description: 'What to deploy'
         type: choice
@@ -50,6 +58,14 @@ on:
         description: 'Benchmark: GPU types to compare, the first is the reference'
         type: string
         default: 'L4,L40S'
+      bench_source:
+        description: 'Benchmark: an upload in yomira-raw to compare the pictures on (empty: test clip)'
+        type: string
+        default: ''
+      bench_start:
+        description: 'Benchmark: where in that upload to start, in seconds'
+        type: string
+        default: '600'
 
 permissions:
   contents: read
@@ -89,6 +105,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run one piece on each GPU type
+        if: inputs.bench_source == ''
         working-directory: cloud/gpu
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
@@ -99,6 +116,31 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q modal==1.7.0
           /tmp/venv/bin/modal run modal_app.py::benchmark --gpus "$GPUS" --seconds 30
+
+      - name: Compare the pictures on a real episode
+        if: inputs.bench_source != ''
+        working-directory: cloud/gpu
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          GPUS: ${{ inputs.bench_gpus }}
+          SOURCE: ${{ inputs.bench_source }}
+          START: ${{ inputs.bench_start }}
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q modal==1.7.0 boto3==1.35.99
+          /tmp/venv/bin/modal run modal_app.py::verify --source-key "$SOURCE" --start "$START" --gpus "$GPUS" --out /tmp/a4k-verify
+
+      - name: Keep the report and close-ups
+        if: inputs.bench_source != '' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: picture-comparison
+          path: /tmp/a4k-verify
+          if-no-files-found: ignore
 
   deploy:
     name: Deploy
@@ -157,6 +199,7 @@ jobs:
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           A4K_TRIGGER_TOKEN: ${{ secrets.A4K_TRIGGER_TOKEN }}
           A4K_GPU: ${{ inputs.gpu }}
+          A4K_SMOOTH_GPU: ${{ inputs.smooth_gpu != 'same' && inputs.smooth_gpu || '' }}
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q modal==1.7.0

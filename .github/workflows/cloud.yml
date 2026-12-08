@@ -49,7 +49,7 @@ on:
         description: 'Modal GPU type for smoother motion (RIFE) pieces'
         type: choice
         options: [same, L4, A10, L40S]
-        default: same
+        default: L40S
       target:
         description: 'What to deploy'
         type: choice

@@ -13,6 +13,25 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.12] - 2026-12-08
+
+Cloud episodes come back sooner, with the same picture.
+
+### Improved
+- Cloud enhancement: two episodes are in progress at once, one step apart. While the server works
+  on one episode, the next one is already being sent, and a finished episode downloads while the
+  server works on the next. The notification says when an episode is waiting for the server or for
+  the other download.
+- Cloud enhancement: the result downloads straight into the episode's folder and is renamed when
+  complete, so the "Saving to the download folder" copy at the end is gone. It is still used when
+  that folder cannot be written directly. An unfinished download in the folder never shows up as an
+  episode and is removed when the episode is removed from the queue.
+- Cloud enhancement: the app checks on the server every 5 seconds instead of 15, and the server
+  checks the result while it uploads it, so each episode finishes a little sooner.
+- Cloud enhancement: episodes with smoother motion run on a faster GPU on the server, about 2.4
+  times faster for the same price. The picture is the same: checked frame by frame, without
+  compression, on an episode with fast fights.
+
 ## Yomira [1.14.0-beta.11] - 2026-12-07
 
 No more frame drops on 60 fps episodes, and cloud fixes.

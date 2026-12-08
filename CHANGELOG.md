@@ -13,6 +13,16 @@ All notable changes to Yomira are listed here. The format follows
 
 ## Unreleased
 
+## Yomira [1.14.0-beta.13] - 2026-12-08
+
+### Fixed
+- Cloud enhancement: an episode added to the queue while another one is in the cloud now starts
+  within a few seconds, beside it, instead of waiting for the first one to finish.
+
+### Other
+- Cloud server: smoother motion pieces that run on the L40S count toward the monthly GPU hours at
+  what they cost, 2.26 times an L4 second, as the documentation already said.
+
 ## Yomira [1.14.0-beta.12] - 2026-12-08
 
 Cloud episodes come back sooner, with the same picture.
